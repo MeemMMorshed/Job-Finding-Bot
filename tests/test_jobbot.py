@@ -1,0 +1,406 @@
+from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
+import email as email_parser
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import smtplib
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from jobbot.classify import classify, experience_from
+from jobbot.config import ConfigError, EmailConfig, Source, load_email, load_preferences
+from jobbot.http import RequestError
+from jobbot.mail import coverage_notes, format_digest, queue_digest, resolve, send_due, smtp_send
+from jobbot.models import Posting, stamp, url_key
+from jobbot.service import discovery, next_slot, schedule, slots_between
+from jobbot.sources import fetch
+from jobbot.store import Store
+
+NOW = datetime(2026, 12, 16, 17, tzinfo=UTC)
+GH = Source("greenhouse", "acme", "Acme")
+LEVER = Source("lever", "acme", "Acme")
+RSS = Source("rss", "startup", url="https://startup.example/feed.xml", complete=False)
+MAIL = EmailConfig("resend", "jobs@example.com", "student@example.com", resend_key="test")
+DETAILED = (
+    "Join our team and design software services that help customers. You'll maintain distributed systems "
+    "and design REST API endpoints. Build modern backend services using Python, SQL, Docker and Git. "
+    "The role works in cross-functional teams to test integrations and deliver improvements to our systems."
+)
+
+
+def job(identifier="311", **kwargs):
+    defaults = dict(
+        external_id=identifier, title="Software Engineer", company="Acme", location="Toronto, ON",
+        description=DETAILED, posting_url=f"https://example.com/jobs/{identifier}",
+        original_at=stamp(NOW - timedelta(hours=2)), original_precision="timestamp",
+    )
+    return Posting(**(defaults | kwargs))
+
+
+class MatchingTests(unittest.TestCase):
+    prefs = load_preferences()
+
+    def check(self, expected, **fields):
+        match, reason = classify(job(**fields), self.prefs, NOW)
+        self.assertEqual(expected, match.category if match else reason)
+        return match
+
+    def test_role_levels_and_description(self):
+        self.check("Strong Match", title="Junior Software Engineer")
+        self.check("Strong Match", title="Software Engineer I")
+        self.check("Potential Match", title="Software Engineer II")
+        self.check("Potential Match", title="Implementation Specialist", description=DETAILED)
+        self.check("Stretch Match", title="Software Engineer II", description="3+ years of software experience.")
+        self.check("senior_or_non_full_time", title="Senior Software Engineer")
+        self.check("senior_or_non_full_time", title="Software Engineer III")
+        self.check("nontechnical_or_insufficient_technical_evidence", title="Account Executive")
+        self.check("non_full_time_employment", employment="Intern")
+        self.check("mandatory_experience_exceeds_threshold", description="4+ years of software development experience.")
+
+    def test_year_ranges_and_preferences(self):
+        match = self.check("Strong Match", description="0–2 years of experience with Python. 5 years of experience is preferred.")
+        self.assertIn("(preferred)", match.experience)
+        match = self.check("Strong Match", description="Qualifications\n2+ years of relevant experience\n"
+                           "Nice to have\n6 years of cloud experience")
+        self.assertIn("6 years of cloud experience (preferred)", match.experience)
+        self.assertEqual(experience_from("5 years of experience with a bachelor's degree or 2 years of experience with a master's degree.")[0], 2)
+        self.check("Strong Match", description="Three years of experience is an asset. Two years of experience required.")
+        self.check("mandatory_experience_exceeds_threshold",
+                   description="Required qualifications\nFive years of industry experience.")
+
+    def test_geography(self):
+        for place in ("Kingston", "Moosonee, ON", "Waterloo", "Sudbury, Ontario", "Toronto / Montréal",
+                      "Remote, Canada", "Remote - Ontario, Canada", "North Bay"):
+            with self.subTest(place=place):
+                self.check("Potential Match", location=place)
+        self.check("Potential Match", location="Canada", workplace="Remote")
+        self.check("Potential Match", location="Remote", description=DETAILED + " Work remotely from Ontario.")
+        for place in ("Gatineau, QC", "London, UK", "Burlington, MA", "Ontario, CA", "Canada", "Remote", "Remote, BC"):
+            with self.subTest(place=place):
+                self.check("outside_ontario_or_remote_eligibility_unknown", location=place)
+        self.check("outside_ontario_or_remote_eligibility_unknown", location="Remote, Canada",
+                   description=DETAILED + " Remote employees must be based in British Columbia.")
+
+    def test_dates_and_start(self):
+        self.check("Strong Match", title="Software Engineer – New Grad (2027 Start)",
+                   description="Open to Class of 2027.")
+        self.check("Potential Match", description="Expected to start in April 2027, with flexible start dates.")
+        self.check("fixed_start_before_graduation", description="Candidates must start on May 15, 2027.")
+        self.check("Strong Match", title="New Grad Software Engineer", description="Start date: July 2027.")
+        self.check("closed_or_expired", closes_at=stamp(NOW - timedelta(hours=1)))
+        self.check("closed_or_expired", closed=True)
+
+    def test_urls(self):
+        self.assertEqual(url_key("http://www.jobs.lever.co/acme/abc/apply?utm_medium=email"),
+                         url_key("https://jobs.lever.co/acme/abc#heading"))
+        self.assertNotEqual(url_key("https://example.com/role?id=a"), url_key("https://example.com/role?id=b"))
+        self.assertEqual(url_key("https://example.com/careers"), "")
+        self.assertEqual(url_key("javascript:alert(1)"), "")
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "db.sqlite3"
+        self.store = Store(self.path)
+        self.prefs = replace(load_preferences(), sources=(GH, LEVER, RSS))
+
+    def candidates(self, instant=NOW):
+        with self.store.connect() as db:
+            return self.store.digest_candidates(db, self.prefs, instant)
+
+    def queue(self, instant=NOW, key="slot", email=MAIL):
+        return queue_digest(self.store, self.prefs, email, instant, key, instant, [])
+
+    def test_initial_window_delayed_discovery_and_baseline(self):
+        baseline = job("old", original_at=stamp(NOW - timedelta(days=2)))
+        undated = job("undated", original_at="", original_precision="")
+        self.store.ingest(GH, [baseline, undated, job("new")], self.prefs, NOW)
+        self.assertEqual([row[1]["external_id"] for row in self.candidates()], ["new"])
+        later = NOW + timedelta(minutes=31)
+        delayed = job("delayed", original_at=stamp(NOW - timedelta(days=2)))
+        result = self.store.ingest(GH, [baseline, undated, job("new"), delayed], self.prefs, later)
+        self.assertEqual(result["new"], 1)
+        self.assertEqual({row[1]["external_id"] for row in self.candidates(later)}, {"new", "delayed"})
+        reopened = Store(self.path)
+        self.assertEqual(reopened.source_states([GH.name])[GH.name]["last_success"], stamp(later))
+
+    def test_dedup_distinct_openings_reposts_and_closure(self):
+        first = job(requisition="RQ1")
+        distinct = job("312", requisition="RQ2")
+        self.store.ingest(GH, [first, distinct], self.prefs, NOW)
+        mirror = job("mirror", posting_url=first.posting_url + "?utm_source=feed")
+        result = self.store.ingest(LEVER, [mirror], self.prefs, NOW)
+        self.assertEqual(result["duplicates"], 1)
+        self.assertEqual(len(self.candidates()), 2)
+        self.assertIsNotNone(self.queue())
+        self.assertEqual(self.candidates(), [])
+        repost = job("repost", requisition="RQ1")
+        self.store.ingest(GH, [repost, distinct], self.prefs, NOW + timedelta(minutes=30))
+        self.assertEqual(self.candidates(), [])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 2)
+        fresh = job("313", title="Platform Engineer")
+        self.store.ingest(GH, [fresh], self.prefs, NOW + timedelta(minutes=31))
+        self.assertEqual(len(self.candidates(NOW + timedelta(minutes=32))), 1)
+        self.store.ingest(GH, [], self.prefs, NOW + timedelta(minutes=33))
+        self.assertEqual(self.candidates(NOW + timedelta(minutes=34)), [])
+
+    def test_similarity_merges_across_sources_but_not_two_openings_in_one_board(self):
+        first = job("one")
+        self.store.ingest(GH, [first, job("another", description="Build Java applications and automated tests.")],
+                          self.prefs, NOW)
+        result = self.store.ingest(LEVER, [job("different-url")], self.prefs, NOW)
+        self.assertEqual(result["duplicates"], 1)
+        self.assertEqual(len(self.candidates()), 2)
+
+    def test_sparse_startup_mirror_uses_unique_employer_record(self):
+        primary = job("primary", location="Canada; Toronto; Toronto, Ontario, Canada", workplace="Remote")
+        self.store.ingest(GH, [primary], self.prefs, NOW)
+        mirror = job("startup", location="Canada", workplace="Remote", direct=False,
+                     original_at="", activity_at=stamp(NOW), description="Canada, remote")
+        result = self.store.ingest(RSS, [mirror], self.prefs, NOW)
+        self.assertEqual(result["duplicates"], 1)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0][4], [GH.name, RSS.name])
+
+    def test_sparse_feed_does_not_override_explicit_employer_experience(self):
+        primary = job("primary", location="Canada; Toronto", workplace="Remote",
+                      description="Minimum 5+ years of professional software experience.")
+        self.store.ingest(GH, [primary], self.prefs, NOW)
+        mirror = job("startup", location="Canada", workplace="Remote", direct=False,
+                     original_at="", activity_at=stamp(NOW), description="Canada, remote")
+        self.store.ingest(RSS, [mirror], self.prefs, NOW)
+        self.assertEqual(self.candidates(), [])
+
+    def test_ambiguous_similarity_preserves_distinct_records(self):
+        self.store.ingest(GH, [job("one"), job("two")], self.prefs, NOW)
+        self.store.ingest(LEVER, [job("three")], self.prefs, NOW)
+        self.assertEqual(len(self.candidates()), 3)
+
+    def test_reopening_records_history_and_preserves_delivery_identity(self):
+        self.store.ingest(GH, [job()], self.prefs, NOW)
+        self.queue()
+        self.store.ingest(GH, [], self.prefs, NOW + timedelta(minutes=30))
+        self.store.ingest(GH, [job()], self.prefs, NOW + timedelta(minutes=60))
+        with self.store.connect() as db:
+            events = [row["event"] for row in db.execute("SELECT event FROM posting_events ORDER BY id")]
+        self.assertEqual(events, ["removed", "reopened"])
+        self.assertEqual(self.candidates(NOW + timedelta(minutes=60)), [])
+
+    def test_outbox_resend_recovers_after_timeout_and_restart(self):
+        self.store.ingest(GH, [job()], self.prefs, NOW)
+        digest = self.queue()
+        self.assertIsNone(self.queue())
+        transport = Mock()
+        transport.json.side_effect = [RequestError("timeout", ambiguous=True), {"id": "accepted-1"}]
+        send_due(self.store, MAIL, transport, NOW, Mock(), clock=lambda: NOW)
+        self.assertEqual(self.store.status()["digests"][0]["state"], "retry")
+        later = NOW + timedelta(minutes=1)
+        restarted = Store(self.path)
+        send_due(restarted, MAIL, transport, later, Mock(), clock=lambda: later)
+        self.assertEqual(restarted.status()["digests"][0]["state"], "sent")
+        requests = transport.json.call_args_list
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(requests[0].kwargs["headers"]["Idempotency-Key"], "ontario-tech-jobs/" + digest)
+        self.assertEqual(self.candidates(later), [])
+
+    def test_resend_does_not_retry_after_idempotency_window(self):
+        self.store.ingest(GH, [job()], self.prefs, NOW)
+        self.queue()
+        transport = Mock()
+        transport.json.side_effect = RequestError("timeout", ambiguous=True)
+        send_due(self.store, MAIL, transport, NOW, Mock(), clock=lambda: NOW)
+        late = NOW + timedelta(hours=24)
+        send_due(self.store, MAIL, transport, late, Mock(), clock=lambda: late)
+        self.assertEqual(transport.json.call_count, 1)
+        self.assertEqual(self.store.status()["digests"][0]["state"], "uncertain")
+
+    def test_smtp_disconnection_requires_reconciliation(self):
+        self.store.ingest(GH, [job()], self.prefs, NOW)
+        smtp = replace(MAIL, provider="smtp", smtp_host="smtp.example.com", smtp_port=465, smtp_security="ssl")
+        digest = self.queue(email=smtp)
+        with patch("jobbot.mail.smtp_send", side_effect=RequestError("Lost after DATA", ambiguous=True)) as sender:
+            send_due(self.store, smtp, Mock(), NOW, Mock(), clock=lambda: NOW)
+            send_due(self.store, smtp, Mock(), NOW, Mock(), clock=lambda: NOW)
+            sender.assert_called_once()
+        self.assertEqual(self.store.status()["digests"][0]["state"], "uncertain")
+        self.assertEqual(self.candidates(), [])
+        resolve(self.store, digest, False, NOW)
+        self.assertEqual(len(self.candidates()), 1)
+
+    def test_smtp_wire_message_and_positive_receipt(self):
+        smtp = replace(MAIL, provider="smtp", smtp_host="smtp.example.com", smtp_port=465, smtp_security="ssl")
+        self.queue(email=smtp)
+        with self.store.connect() as db:
+            row = db.execute("SELECT * FROM digests").fetchone()
+        payload = json.loads(row["payload"])
+        with patch("jobbot.mail.smtplib.SMTP_SSL") as connector:
+            client = connector.return_value
+            for phase in (client.mail, client.rcpt, client.data):
+                phase.return_value = (250, b"accepted")
+            receipt = smtp_send(smtp, row, payload)
+            message = email_parser.message_from_bytes(client.data.call_args.args[0])
+            self.assertEqual(message["Message-ID"], receipt)
+            self.assertEqual(message["To"], MAIL.recipient)
+            self.assertEqual([part.get_content_type() for part in message.get_payload()], ["text/plain", "text/html"])
+            client.data.side_effect = smtplib.SMTPDataError(451, b"temporarily rejected")
+            with self.assertRaises(RequestError) as failure:
+                smtp_send(smtp, row, payload)
+            self.assertFalse(failure.exception.ambiguous)
+
+    def test_source_failure_isolated_from_successful_empty(self):
+        now = NOW
+        self.prefs = replace(self.prefs, sources=(GH, LEVER))
+        with patch("jobbot.service.utcnow", return_value=now), patch("jobbot.service.fetch") as fetcher:
+            fetcher.side_effect = lambda source, _: [] if source == LEVER else (_ for _ in ()).throw(
+                RequestError("HTTP 503 from upstream", status=503)
+            )
+            discovery(self.store, self.prefs, Mock(), force=True, now=now)
+        state = self.store.source_states([GH.name, LEVER.name])
+        self.assertEqual(state[GH.name]["state"], "failed")
+        self.assertIsNone(state[GH.name]["last_success"])
+        self.assertEqual(state[LEVER.name]["retrieved"], 0)
+        self.assertEqual(len(coverage_notes(self.store, self.prefs, now)), 1)
+
+    def test_digest_handles_all_jobs_and_escapes_feed_content(self):
+        self.store.ingest(GH, [job(str(i), company=f"Co {i}", title="Software Engineer")
+                               for i in range(125)], self.prefs, NOW)
+        jobs = self.candidates()
+        self.assertEqual(len(jobs), 125)
+        jobs[0][1]["title"] = '<img src="bad">'
+        payload = format_digest(jobs, NOW, self.prefs, ["Source failed"], MAIL.sender, MAIL.recipient)
+        self.assertIn("125 New Opportunities", payload["subject"])
+        self.assertEqual(payload["html"].count("<article"), 125)
+        self.assertIn("&lt;img", payload["html"])
+        self.assertNotIn('<img src="bad">', payload["html"])
+        self.assertIn("Source failed", payload["text"])
+        self.assertIn("Not specified.", payload["text"])
+        HTMLParser().feed(payload["html"])
+
+    def test_zero_results_and_unavailable_coverage_are_distinct(self):
+        empty = format_digest([], NOW, self.prefs, [], MAIL.sender, MAIL.recipient)
+        self.assertIn("No new opportunities were found in the completed searches.", empty["text"])
+        notes = coverage_notes(self.store, self.prefs, NOW)
+        unavailable = format_digest([], NOW, self.prefs, notes, MAIL.sender, MAIL.recipient)
+        self.assertIn("No new opportunities could be confirmed.", unavailable["text"])
+        self.assertNotIn("completed searches", unavailable["text"])
+
+    def test_custom_schedule_handles_nonexistent_and_repeated_hours(self):
+        prefs = replace(self.prefs, email_times=(time(1, 30), time(2, 30)))
+        spring = list(slots_between(prefs, datetime(2027, 3, 14, 0, tzinfo=UTC),
+                                    datetime(2027, 3, 15, 0, tzinfo=UTC)))
+        fall = list(slots_between(prefs, datetime(2027, 11, 7, 0, tzinfo=UTC),
+                                  datetime(2027, 11, 8, 0, tzinfo=UTC)))
+        self.assertEqual([key.rsplit("/", 1)[-1] for _, key in spring], ["01:30"])
+        self.assertEqual([key.rsplit("/", 1)[-1] for _, key in fall], ["01:30", "02:30"])
+
+    def test_durable_schedule_and_weekend_dst(self):
+        span = list(slots_between(self.prefs, datetime(2027, 3, 13, tzinfo=UTC),
+                                  datetime(2027, 3, 16, tzinfo=UTC)))
+        eight = {instant.astimezone(self.prefs.timezone).date(): instant.hour
+                 for instant, key in span if key.endswith("08:00")}
+        self.assertEqual(eight[date(2027, 3, 13)], 13)
+        self.assertEqual(eight[date(2027, 3, 14)], 12)
+        start = NOW - timedelta(minutes=1)
+        schedule(self.store, self.prefs, MAIL, start)
+        schedule(self.store, self.prefs, MAIL, NOW)
+        schedule(Store(self.path), self.prefs, MAIL, NOW + timedelta(seconds=8))
+        self.assertEqual(len(self.store.status()["digests"]), 1)
+        self.assertEqual(next_slot(self.prefs, NOW).hour, 23)
+        notes = coverage_notes(self.store, self.prefs, NOW)
+        self.assertEqual(len(notes), 3)
+
+
+class SourceTests(unittest.TestCase):
+    def test_greenhouse_and_ashby_dates(self):
+        http = Mock()
+        http.json.return_value = {"jobs": [{"id": 9, "title": "Data Engineer",
+            "company_name": "Acme", "absolute_url": "https://example.org/jobs/9",
+            "location": {"name": "Kingston, Ontario"}, "content": "&lt;p&gt;Python&lt;/p&gt;",
+            "first_published": "2026-12-15T22:25:00Z", "updated_at": "2026-12-16T10:00:00Z"}]}
+        row = fetch(GH, http)[0]
+        self.assertEqual(row.description, "Python")
+        self.assertEqual(row.original_precision, "timestamp")
+        self.assertNotEqual(row.original_at, row.updated_at)
+        http.json.return_value = {"jobs": [{"id": "7", "title": "Data Engineer",
+            "jobUrl": "https://jobs.ashbyhq.com/acme/7", "applyUrl": "https://jobs.ashbyhq.com/acme/7/apply",
+            "isListed": True, "isRemote": True, "location": "Canada", "employmentType": "FullTime",
+            "publishedAt": "2026-12-15T22:25:00Z", "descriptionPlain": "Build Python pipelines."}]}
+        row = fetch(Source("ashby", "acme", "Acme"), http)[0]
+        self.assertEqual(row.original_at, "")
+        self.assertEqual(row.activity_label, "Ashby last published")
+        self.assertEqual(row.workplace, "Remote")
+        self.assertTrue(row.apply_url.endswith("/apply"))
+
+    def test_lever_pages_and_direct_apply(self):
+        http = Mock()
+        rows = [{"id": str(i), "text": "AI Engineer", "categories": {"location": "Ontario"},
+                 "createdAt": 1797420000000, "hostedUrl": f"https://jobs.lever.co/acme/{i}",
+                 "applyUrl": f"https://jobs.lever.co/acme/{i}/apply",
+                 "lists": [{"text": "Qualifications", "content": "<li>Python</li>"}]}
+                for i in range(101)]
+        http.json.side_effect = [rows[:100], rows[100:]]
+        result = fetch(LEVER, http)
+        self.assertEqual(len(result), 101)
+        self.assertIn("Python", result[0].description)
+        self.assertIn("skip=100", http.json.call_args.args[0])
+
+    def test_smartrecruiters_uses_only_own_detail_endpoint(self):
+        http = Mock()
+        http.json.side_effect = [{"totalFound": 1, "content": [{"id": "abc", "ref": "https://example.org/private"}]},
+            {"name": "Engineer", "location": {"city": "Toronto", "region": "ON"},
+             "postingUrl": "https://jobs.smartrecruiters.com/Acme/abc",
+             "applyUrl": "https://jobs.smartrecruiters.com/Acme/abc/apply",
+             "releasedDate": "2026-12-15T22:25:00+00:00",
+             "typeOfEmployment": {"label": "Full-time"},
+             "jobAd": {"sections": {"qualifications": {"title": "Qualifications", "text": "<p>Python</p>"}}}}]
+        result = fetch(Source("smartrecruiters", "Acme", "Acme"), http)
+        self.assertIn("api.smartrecruiters.com", http.json.call_args.args[0])
+        self.assertEqual(result[0].description, "Qualifications\nPython")
+
+    def test_rss_entry_and_untrusted_xml(self):
+        http = Mock()
+        http.request.return_value = b"""<rss version="2.0"><channel><item>
+            <title>Backend Engineer at Acme</title><link>https://startup.example/jobs/24</link>
+            <guid>24</guid><category>Toronto (Hybrid)</category><description>Python and SQL</description>
+            <pubDate>Wed, 16 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"""
+        result = fetch(RSS, http)
+        self.assertEqual(result[0].company, "Acme")
+        self.assertEqual(result[0].location, "Toronto (Hybrid)")
+        self.assertEqual(result[0].original_at, "")
+        self.assertEqual(result[0].activity_label, "RSS publication date")
+        http.check_robots.assert_called_once_with(RSS.url)
+        http.request.return_value = b'<!DOCTYPE foo [<!ENTITY x "boom">]><rss>&x;</rss>'
+        with self.assertRaises(RequestError):
+            fetch(RSS, http)
+
+    def test_new_grad_feed_parses_location_from_real_summary_shape(self):
+        http = Mock()
+        http.request.return_value = b"""<rss version="2.0"><channel><item>
+            <title>Software Engineer I at Acme</title><link>https://acme.example/jobs/510</link>
+            <guid>510</guid><description>New grad role at Acme in Ottawa, ON. Category: Software Engineering</description>
+            <pubDate>Wed, 16 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"""
+        source = replace(RSS, board="new-grad-jobs", feeds_direct_links=True)
+        row = fetch(source, http)[0]
+        self.assertEqual(row.location, "Ottawa, ON")
+        self.assertFalse(row.direct)
+        self.assertEqual(row.apply_url, "https://acme.example/jobs/510")
+        self.assertEqual(row.original_at, "")
+
+    def test_configuration_requires_provider_credentials(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ConfigError):
+                load_email()
+        with patch.dict(os.environ, {"JOBBOT_EMAIL_FROM": MAIL.sender, "JOBBOT_EMAIL_TO": MAIL.recipient,
+                                    "RESEND_API_KEY": "test"}, clear=True):
+            self.assertEqual(load_email(), MAIL)
+
+
+if __name__ == "__main__":
+    unittest.main()

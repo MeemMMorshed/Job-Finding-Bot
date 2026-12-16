@@ -1,0 +1,286 @@
+"""Adapters for public employer APIs and documented RSS/Atom feeds."""
+
+from datetime import UTC, datetime
+from html import unescape
+from email.utils import parsedate_to_datetime
+import re
+from urllib.parse import quote, urlencode, urlsplit
+from xml.etree import ElementTree as ET
+
+from .http import RequestError
+from .models import Posting, clean_text, normalized, stamp, timestamp, web_url
+
+
+def text_list(*values):
+    return "; ".join(dict.fromkeys(text for value in values if (text := clean_text(value))))
+
+
+def ranges(values):
+    result = []
+    for value in values or ():
+        low = value.get("min", value.get("min_value", value.get("minValue")))
+        high = value.get("max", value.get("max_value", value.get("maxValue")))
+        if low is None and high is None:
+            continue
+        unit = value.get("interval") or value.get("period") or value.get("unit") or ""
+        currency = value.get("currency") or value.get("currency_type") or ""
+        if low is None:
+            amount = f"Up to {high:,g}" if isinstance(high, (int, float)) else f"Up to {high}"
+        elif high is None:
+            amount = f"From {low:,g}" if isinstance(low, (int, float)) else f"From {low}"
+        else:
+            amount = "–".join(f"{n:,g}" if isinstance(n, (int, float)) else str(n) for n in (low, high))
+        result.append(" ".join(str(part) for part in (amount, currency, unit) if part).strip()
+                      + ("" if currency else " (currency not specified)"))
+    return "; ".join(dict.fromkeys(result))
+
+
+def listed(payload, key=None):
+    rows = payload if key is None else payload.get(key)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise RequestError("Unexpected listing format")
+    return rows
+
+
+def posting(source, external_id, title, location, description, url, **kwargs):
+    company = clean_text(kwargs.pop("company", "")) or source.company
+    title = clean_text(title)
+    url = web_url(url)
+    if external_id is None or external_id == "" or not title or not company or not url:
+        raise RequestError("Listing missing required job ID, company, title or URL")
+    return Posting(str(external_id), title, company, clean_text(location), clean_text(description), url, **kwargs)
+
+
+def greenhouse(source, http):
+    url = f"https://boards-api.greenhouse.io/v1/boards/{source.board}/jobs?content=true"
+    result = []
+    for row in listed(http.json(url), "jobs"):
+        original = timestamp(row.get("first_published"))
+        description = row.get("content") or ""
+        # Greenhouse escapes its inline job HTML in the JSON representation.
+        if "&lt;" in description:
+            description = unescape(description)
+        company = row.get("company_name") or source.company
+        location = row.get("location") or {}
+        offices = [o.get("location") for o in row.get("offices") or []] if not location.get("name") else []
+        employment = row.get("employment") or {}
+        result.append(posting(
+            source, row.get("id"), row.get("title"), text_list(location.get("name"), *offices),
+            description, row.get("absolute_url"), company=company,
+            original_at=original, original_precision="date" if len(original) == 10 else "timestamp" if original else "",
+            updated_at=timestamp(row.get("updated_at")), closes_at=timestamp(row.get("application_deadline"), end_of_day=True),
+            requisition=str(row.get("requisition_id") or row.get("internal_job_id") or ""),
+            employment=clean_text(employment.get("name") or employment.get("type") or "") if isinstance(employment, dict)
+            else clean_text(employment),
+        ))
+    return result
+
+
+def lever(source, http):
+    endpoint = f"https://api.lever.co/v0/postings/{source.board}"
+    result = []
+    ids = set()
+    limit = 100
+    for skip in range(0, 10000, limit):
+        rows = listed(http.json(endpoint + "?" + urlencode({"mode": "json", "limit": limit, "skip": skip})))
+        for row in rows:
+            if row.get("id") in ids:
+                raise RequestError("Lever pagination repeated a posting")
+            ids.add(row.get("id"))
+            categories = row.get("categories") or {}
+            sections = [clean_text(section.get("text")) + "\n" + clean_text(section.get("content"))
+                        for section in row.get("lists") or []]
+            main = clean_text(row.get("descriptionBodyPlain") or row.get("descriptionPlain") or row.get("description"))
+            # Some payloads include the qualifications in both the description and lists.
+            description = "\n".join([main, *(section for section in sections if section not in main),
+                                     clean_text(row.get("additionalPlain") or row.get("additional"))])
+            created = row.get("createdAt")
+            activity = ""
+            if isinstance(created, (int, float)) and 0 < created < 253402300799000:
+                activity = stamp(datetime.fromtimestamp(created / 1000, UTC))
+            result.append(posting(
+                source, row.get("id"), row.get("text"),
+                text_list(categories.get("location"), *(categories.get("allLocations") or [])), description,
+                row.get("hostedUrl"), apply_url=web_url(row.get("applyUrl")),
+                workplace=clean_text(row.get("workplaceType")), employment=clean_text(categories.get("commitment")),
+                activity_at=activity, activity_label="Lever record creation" if activity else "",
+                salary=ranges([row["salaryRange"]]) if row.get("salaryRange") else "",
+            ))
+        if len(rows) < limit:
+            return result
+    raise RequestError("Lever pagination safety limit exceeded")
+
+
+def postal_address(address):
+    if not address:
+        return ""
+    address = address.get("postalAddress", address)
+    parts = [clean_text(address.get(field)) for field in ("addressLocality", "addressRegion", "addressCountry")]
+    if parts[2].casefold() == "ca":
+        parts[2] = "Canada"
+    return ", ".join(dict.fromkeys(part for part in parts if part))
+
+
+def ashby(source, http):
+    endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{source.board}?includeCompensation=true"
+    result = []
+    for row in listed(http.json(endpoint), "jobs"):
+        if row.get("isListed") is False:
+            continue
+        apply = web_url(row.get("applyUrl"))
+        job_url = web_url(row.get("jobUrl"))
+        locations = [row.get("location"), postal_address(row.get("address"))]
+        for secondary in row.get("secondaryLocations") or []:
+            locations.extend([secondary.get("location"), postal_address(secondary.get("address"))])
+        activity = timestamp(row.get("publishedAt"))
+        salary = ""
+        compensation = row.get("compensation") or {}
+        if row.get("shouldDisplayCompensationOnJobPostings") is not False:
+            salary = clean_text(compensation.get("scrapeableCompensationSalarySummary"))
+            if not salary:
+                salary = ranges([part for part in compensation.get("summaryComponents", [])
+                                 if normalized(part.get("compensationType", "")) in {"salary", "base",
+                                                                                     "base salary"}])
+        result.append(posting(
+            source, row.get("id") or job_url, row.get("title"), text_list(*locations),
+            row.get("descriptionPlain") or row.get("descriptionHtml"), job_url,
+            apply_url=apply, workplace=clean_text(row.get("workplaceType")) or ("Remote" if row.get("isRemote") else ""),
+            employment=clean_text(row.get("employmentType")), activity_at=activity,
+            activity_label="Ashby last published" if activity else "", salary=salary,
+        ))
+    return result
+
+
+def smartrecruiters(source, http):
+    endpoint = f"https://api.smartrecruiters.com/v1/companies/{source.board}/postings"
+    result = []
+    ids = set()
+    limit = 100
+    for offset in range(0, 10000, limit):
+        params = urlencode({"limit": limit, "offset": offset, "country": "ca"})
+        payload = http.json(endpoint + "?" + params)
+        total = payload.get("totalFound")
+        if type(total) is not int or total < 0:
+            raise RequestError("SmartRecruiters response missing posting count")
+        rows = listed(payload, "content") if total or "content" in payload else []
+        if not rows and offset < total:
+            raise RequestError("SmartRecruiters pagination ended before the reported count")
+        for row in rows:
+            identifier = row.get("id")
+            if not identifier or identifier in ids:
+                raise RequestError("Invalid SmartRecruiters pagination or posting ID")
+            ids.add(identifier)
+            try:
+                detail = http.json(endpoint + "/" + quote(str(identifier), safe=""))
+            except RequestError as exc:
+                if exc.status == 404:
+                    continue
+                raise
+            location = detail.get("location") or row.get("location") or {}
+            city_region = ", ".join(clean_text(location[field]) for field in ("city", "region")
+                                    if location.get(field))
+            place = text_list(city_region, "Canada" if not city_region and location.get("country", "").lower() == "ca" else "")
+            sections = (detail.get("jobAd") or {}).get("sections") or {}
+            description = "\n".join(clean_text(part.get("title")) + "\n" + clean_text(part.get("text"))
+                                    for part in sections.values() if isinstance(part, dict))
+            released = timestamp(detail.get("releasedDate") or row.get("releasedDate"))
+            employment = detail.get("typeOfEmployment") or row.get("typeOfEmployment") or {}
+            result.append(posting(
+                source, identifier, detail.get("name") or row.get("name"), place, description,
+                detail.get("postingUrl") or detail.get("applyUrl"), apply_url=web_url(detail.get("applyUrl")),
+                workplace="Remote" if location.get("remote") else "", employment=clean_text(employment.get("label")),
+                activity_at=released, activity_label="SmartRecruiters posting release" if released else "",
+                closed=detail.get("active") is False,
+                requisition=str(detail.get("refNumber") or row.get("refNumber") or ""),
+            ))
+        if offset + len(rows) >= total:
+            return result
+    raise RequestError("SmartRecruiters pagination safety limit exceeded")
+
+
+def feed_date(value):
+    iso = timestamp(value)
+    if iso or not value:
+        return iso
+    try:
+        parsed = parsedate_to_datetime(value)
+        return stamp(parsed) if parsed.tzinfo is not None else ""
+    except (ValueError, TypeError, OverflowError):
+        return ""
+
+
+def feed_rows(raw):
+    if re.search(br"<!\s*(?:DOCTYPE|ENTITY)", raw, re.I) or b"\x00" in raw:
+        raise RequestError("Feed contains an unsupported XML declaration or encoding")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise RequestError("Invalid RSS/Atom XML") from exc
+    for element in root.iter():
+        element.tag = element.tag.split("}")[-1]
+    if root.tag == "rss" and root.find("channel") is not None:
+        return root.findall("./channel/item")
+    if root.tag == "feed":
+        return root.findall("./entry")
+    raise RequestError("Unexpected RSS/Atom document format")
+
+
+def rss(source, http):
+    http.check_robots(source.url)
+    result = []
+    for item in feed_rows(http.request(source.url)):
+        fields = {element.tag: (element.text or "").strip() for element in item}
+        title = fields.get("title", "")
+        company = fields.get("company") or source.company
+        if not company:
+            title, separator, company = title.rpartition(" at ")
+            if not separator:
+                raise RequestError("RSS entry lacks company information")
+        url = next((link.get("href") or link.text for link in item.findall("link")
+                    if link.get("rel", "alternate") == "alternate"), "")
+        pub_date = feed_date(fields.get("pubDate") or fields.get("published") or fields.get("date"))
+        original = feed_date(fields.get("datePosted")) or (pub_date if source.feed_dates_are_original else "")
+        activity = pub_date if not original else ""
+        content = fields.get("encoded") or fields.get("description") or fields.get("content") or fields.get("summary") or ""
+        location = fields.get("location") or fields.get("jobLocation") or fields.get("category") or ""
+        # This public new-grad feed places the employer location in its summary.
+        if not location and source.board == "new-grad-jobs":
+            summary = re.fullmatch(r"New grad role at " + re.escape(company) + r" in (.+?)\. Category: (.+)",
+                                   clean_text(content), re.I)
+            if summary:
+                location = summary[1]
+                content = f"Source category: {summary[2]}"
+        direct_link = web_url(fields.get("applyUrl")) or (web_url(url) if source.feeds_direct_links else "")
+        if direct_link and any(urlsplit(direct_link).hostname.endswith(domain) for domain in (
+            ".indeed.com", ".linkedin.com", ".glassdoor.com", ".ziprecruiter.com", ".wellfound.com"
+        )):
+            direct_link = ""
+        # The startup feed emits day-precision indexing dates at midnight UTC.
+        if activity and source.board == "startupsnorth" and activity[11:19] == "00:00:00":
+            activity = activity[:10]
+        result.append(posting(
+            source, fields.get("guid") or fields.get("id") or url, title, location, content, url,
+            company=company, apply_url=direct_link, direct=False, original_at=original,
+            original_precision="date" if len(original) == 10 else "timestamp" if original else "",
+            activity_at=activity, activity_label="RSS publication date" if activity else "",
+            updated_at=feed_date(fields.get("updated")), closes_at=timestamp(fields.get("validThrough"), end_of_day=True),
+            salary=clean_text(fields.get("salary")), employment=clean_text(fields.get("employmentType")),
+            workplace=clean_text(fields.get("workplaceType")),
+        ))
+    return result
+
+
+ADAPTERS = {
+    "greenhouse": greenhouse,
+    "lever": lever,
+    "ashby": ashby,
+    "smartrecruiters": smartrecruiters,
+    "rss": rss,
+}
+
+
+def fetch(source, http):
+    try:
+        return ADAPTERS[source.kind](source, http)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise RequestError(f"Unexpected {source.kind} listing format ({type(exc).__name__})") from exc

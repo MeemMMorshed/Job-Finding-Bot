@@ -1,0 +1,34 @@
+services:
+  jobbot:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      JOBBOT_DB: /app/data/jobs.sqlite3
+      JOBBOT_CONFIG: /app/config/preferences.json
+    volumes:
+      - jobs:/app/data
+      - ./preferences.json:/app/config/preferences.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "python", "-m", "jobbot", "health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  jobs:
