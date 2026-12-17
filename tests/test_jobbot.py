@@ -2,12 +2,15 @@ from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, time, timedelta
 import email as email_parser
+from html import escape
 from html.parser import HTMLParser
+import importlib.util
 import json
 import os
 from pathlib import Path
 import smtplib
 import tempfile
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,7 +21,7 @@ from jobbot.http import Http, RequestError
 from jobbot.mail import coverage_notes, format_digest, queue_digest, resolve, send_due, smtp_send
 from jobbot.models import Posting, stamp, url_key, utcnow
 from jobbot.service import discovery, next_slot, schedule, slots_between
-from jobbot.sources import fetch
+from jobbot.sources import fetch, wellfound_recent, yc_page
 from jobbot.store import Store
 
 NOW = datetime(2026, 12, 16, 17, tzinfo=UTC)
@@ -110,6 +113,8 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(url_key("http://www.jobs.lever.co/acme/abc/apply?utm_medium=email"),
                          url_key("https://jobs.lever.co/acme/abc#heading"))
         self.assertNotEqual(url_key("https://example.com/role?id=a"), url_key("https://example.com/role?id=b"))
+        self.assertEqual(url_key("https://solace.bamboohr.com/careers/841?source=indeed&src=indeed&postedDate=2026-12-16"),
+                         url_key("https://solace.bamboohr.com/careers/841"))
         self.assertEqual(url_key("https://example.com/careers"), "")
         self.assertEqual(url_key("javascript:alert(1)"), "")
 
@@ -691,6 +696,78 @@ class SourceTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(http.check_robots, [url] * 4))
         request.assert_called_once_with("https://www.jobbank.gc.ca/robots.txt")
+
+    def test_marketplace_source_preserves_board_date_and_direct_application(self):
+        frame = Mock()
+        frame.attrs = {"errors": {}}
+        row = Mock()
+        row.to_dict.return_value = {
+            "id": "in-abc", "title": "Junior Software Engineer", "company": "Example",
+            "location": "Waterloo, ON, Canada", "job_url": "https://ca.indeed.com/viewjob?jk=abc",
+            "job_url_direct": "https://example.com/apply/abc", "date_posted": date(2026, 12, 16),
+            "job_type": "fulltime", "description": "Build software in Python.",
+            "min_amount": 100000.0, "max_amount": 120000.0, "currency": "CAD",
+            "interval": "yearly", "is_remote": False,
+        }
+        frame.iterrows.return_value = [(0, row)]
+        fake = types.SimpleNamespace(scrape_jobs=Mock(return_value=frame))
+        with patch.dict("sys.modules", {"jobspy": fake}):
+            jobs = fetch(Source("jobspy", "indeed-software-engineer", complete=False, queries=("software engineer",)), None)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].apply_url, "https://example.com/apply/abc")
+        self.assertEqual(jobs[0].original_at, "")
+        self.assertEqual(jobs[0].activity_at, "2026-12-16")
+        self.assertIn("CAD", jobs[0].salary)
+
+    def test_marketplace_block_is_recorded_as_failure(self):
+        frame = Mock()
+        frame.attrs = {"errors": {"google": "no job data returned"}}
+        fake = types.SimpleNamespace(scrape_jobs=Mock(return_value=frame))
+        with patch.dict("sys.modules", {"jobspy": fake}):
+            with self.assertRaisesRegex(RequestError, "no job data returned"):
+                fetch(Source("jobspy", "google-software-engineer", complete=False, queries=("software engineer",)), None)
+
+    @unittest.skipUnless(importlib.util.find_spec("bs4"), "install requirements.txt")
+    def test_linkedin_public_search_cards_keep_listing_date_separate(self):
+        html = b'''<div class="base-search-card" data-entity-urn="urn:li:jobPosting:123">
+          <h3 class="base-search-card__title">Junior Software Engineer</h3>
+          <h4 class="base-search-card__subtitle">Example</h4>
+          <span class="job-search-card__location">Toronto, Ontario, Canada</span>
+          <time datetime="2026-12-16">1 day ago</time></div>'''
+        http = Mock()
+        http.request.return_value = html
+        jobs = fetch(Source("linkedin", "software-engineer", complete=False), http)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].posting_url, "https://www.linkedin.com/jobs/view/123/")
+        self.assertEqual(jobs[0].activity_at, "2026-12-16")
+        self.assertEqual(jobs[0].original_at, "")
+        self.assertEqual(jobs[0].location, "Toronto, Ontario, Canada")
+
+    @unittest.skipUnless(importlib.util.find_spec("bs4"), "install requirements.txt")
+    def test_wellfound_source_uses_structured_location_and_listing_date(self):
+        listing = b'<p>Page 1 of 1</p><div><div><a href="/jobs/123-junior-engineer">Junior Engineer</a> today</div></div>'
+        data = {"@type": "JobPosting", "title": "Junior Software Engineer",
+                "identifier": {"value": "123"}, "hiringOrganization": {"name": "Example"},
+                "jobLocation": [{"address": {"addressLocality": "Toronto", "addressRegion": "Ontario",
+                                             "addressCountry": "Canada"}}],
+                "datePosted": "2026-12-16T12:00:00Z", "description": "Build APIs in Python.",
+                "employmentType": "FULL_TIME"}
+        detail = ('<script type="application/ld+json">' + json.dumps(data) + '</script>').encode()
+        http = Mock()
+        http.request.side_effect = lambda url: listing if "/location/" in url else detail
+        jobs = fetch(Source("wellfound", "ontario", complete=False), http)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].location, "Toronto, Ontario, Canada")
+        self.assertEqual(jobs[0].original_at, "")
+        self.assertEqual(jobs[0].activity_label, "Wellfound listing date")
+        self.assertFalse(wellfound_recent("3 months ago"))
+
+    def test_yc_embedded_company_jobs_parse_without_login(self):
+        company = {"props": {"company": {"name": "Example", "jobs": [
+            {"id": 123, "title": "Software Engineer", "location": "Remote (CA)"}
+        ]}}}
+        html = ('<div data-page="' + escape(json.dumps(company), quote=True) + '"></div>').encode()
+        self.assertEqual(yc_page(html)["company"]["jobs"][0]["id"], 123)
 
     def test_configuration_requires_provider_credentials(self):
         with patch.dict(os.environ, {}, clear=True):

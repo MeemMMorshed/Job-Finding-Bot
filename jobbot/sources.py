@@ -1,10 +1,15 @@
-"""Adapters for public employer APIs and documented RSS/Atom feeds."""
+"""Adapters for employer feeds, public listings, and job marketplaces."""
 
-from datetime import UTC, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
 from html import unescape
+from html.parser import HTMLParser
 from email.utils import parsedate_to_datetime
+import json
 import logging
+import math
 import re
+import time
 from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
@@ -366,6 +371,327 @@ def jobbank(source, http):
     return list(result.values())
 
 
+def marketplace_value(value):
+    if value is None or type(value).__name__ in {"NAType", "NaTType"}:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    return value
+
+
+def jobspy_marketplace(source, _http):
+    """Search public marketplace pages; a blocked site is a failed source."""
+    try:
+        from jobspy import scrape_jobs
+    except ImportError as exc:
+        raise RequestError("Install requirements.txt to enable marketplace searches") from exc
+    site = source.board.split("-", 1)[0]
+    result = {}
+    for index, query in enumerate(source.queries):
+        if index:
+            time.sleep(2)
+        options = dict(site_name=site, results_wanted=60, hours_old=168, verbose=0)
+        if site == "google":
+            options["google_search_term"] = f"{query} jobs in Ontario Canada"
+        else:
+            options.update(search_term=query, location="Ontario, Canada", country_indeed="Canada")
+        try:
+            frame = scrape_jobs(**options)
+        except Exception as exc:
+            raise RequestError(f"{site} search failed ({type(exc).__name__})") from exc
+        errors = frame.attrs.get("errors") or {}
+        if errors:
+            raise RequestError(f"{site} search blocked or failed: {errors.get(site) or errors}")
+        for _, raw in frame.iterrows():
+            row = {key: marketplace_value(value) for key, value in raw.to_dict().items()}
+            url = web_url(row.get("job_url"))
+            if not url:
+                continue
+            activity = row.get("date_posted")
+            activity = activity.date().isoformat() if isinstance(activity, datetime) else (
+                activity.isoformat() if isinstance(activity, date) else ""
+            )
+            apply = web_url(row.get("job_url_direct"))
+            if apply and urlsplit(apply).hostname in {
+                "ca.indeed.com", "www.indeed.com", "www.linkedin.com", "www.glassdoor.ca", "www.glassdoor.com"
+            }:
+                apply = ""
+            skills = row.get("skills")
+            description = clean_text(row.get("description"))
+            if isinstance(skills, (list, tuple)):
+                description += "\n" + ", ".join(str(skill) for skill in skills)
+            salary = ranges([{"min": row.get("min_amount") or None,
+                              "max": row.get("max_amount") or None,
+                              "currency": row.get("currency") or "",
+                              "period": row.get("interval") or ""}])
+            job = posting(
+                source, row.get("id") or url, row.get("title"), row.get("location"), description,
+                url, company=row.get("company"), apply_url=apply,
+                workplace="Remote" if row.get("is_remote") is True else "",
+                employment=clean_text(row.get("job_type")), salary=salary,
+                activity_at=activity, activity_label=f"{site.title()} listing date" if activity else "",
+                direct=False,
+            )
+            result[job.external_id] = job
+    return list(result.values())
+
+
+def linkedin_public(source, http):
+    """Read public LinkedIn search cards; keep listing dates distinct from employer dates."""
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError as exc:
+        raise RequestError("Install requirements.txt to enable LinkedIn") from exc
+    remote = source.board.startswith("remote-")
+    query = source.board.removeprefix("remote-").replace("-", " ")
+    result = {}
+    for page in range(6):
+        params = {"keywords": query, "location": "Canada" if remote else "Ontario, Canada",
+                  "f_TPR": "r604800", "sortBy": "DD", "start": page * 60}
+        if remote:
+            params["f_WT"] = "2"
+        url = "https://www.linkedin.com/jobs/search/?" + urlencode(params)
+        soup = BeautifulSoup(http.request(url), "html.parser")
+        cards = soup.select(".base-search-card[data-entity-urn]")
+        if page == 0 and not cards:
+            if re.search(r"no jobs found|no matching jobs", soup.get_text(" ", strip=True), re.I):
+                return []
+            raise RequestError("LinkedIn public search returned no readable job cards")
+        for card in cards:
+            urn = card.get("data-entity-urn", "")
+            match = re.fullmatch(r"urn:li:jobPosting:(\d+)", urn)
+            if not match:
+                continue
+            title = card.select_one(".base-search-card__title")
+            company = card.select_one(".base-search-card__subtitle")
+            place = card.select_one(".job-search-card__location")
+            observed = card.select_one("time[datetime]")
+            if not title or not company:
+                continue
+            activity = timestamp(observed.get("datetime")) if observed else ""
+            job = posting(
+                source, match[1], title.get_text(" ", strip=True) if title else "",
+                place.get_text(" ", strip=True) if place else "", "",
+                f"https://www.linkedin.com/jobs/view/{match[1]}/",
+                company=company.get_text(" ", strip=True) if company else "",
+                workplace="Remote" if remote else "",
+                activity_at=activity, activity_label="LinkedIn listing date" if activity else "", direct=False,
+            )
+            result[job.external_id] = job
+        if len(cards) < 60:
+            return list(result.values())
+    logging.warning('{"event":"source_truncated","source":"%s","pages":6}', source.name)
+    return list(result.values())
+
+
+def wellfound_recent(text):
+    match = re.search(r"\b(\d+)\s+(day|week|month|year)s? ago\b", text, re.I)
+    if not match:
+        return True
+    count, unit = int(match[1]), match[2].lower()
+    return (unit == "day" and count <= 14) or (unit == "week" and count <= 2)
+
+
+def wellfound(source, http):
+    """Read Ontario search pages, then recent postings' JobPosting JSON-LD."""
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError as exc:
+        raise RequestError("Install requirements.txt to enable Wellfound") from exc
+    base = "https://wellfound.com/location/ontario"
+    links = set()
+    page_count = None
+    for page in range(1, 31):
+        url = base if page == 1 else f"{base}?page={page}"
+        soup = BeautifulSoup(http.request(url), "html.parser")
+        if page_count is None:
+            match = re.search(r"Page\s+1\s+of\s+(\d+)", soup.get_text(" ", strip=True))
+            if not match or not 1 <= int(match[1]) <= 30:
+                raise RequestError("Wellfound search pagination is missing or too large")
+            page_count = int(match[1])
+        found = 0
+        for anchor in soup.select('a[href^="/jobs/"]'):
+            href = anchor.get("href", "")
+            if not re.fullmatch(r"/jobs/\d+-[a-z0-9-]+", href):
+                continue
+            found += 1
+            context = anchor.parent.parent.get_text(" ", strip=True) if anchor.parent.parent else ""
+            if wellfound_recent(context):
+                links.add("https://wellfound.com" + href)
+        if page == 1 and found == 0:
+            raise RequestError("Wellfound search returned no readable job links")
+        if page >= page_count:
+            break
+
+    def detail(url):
+        try:
+            soup = BeautifulSoup(http.request(url), "html.parser")
+        except RequestError as exc:
+            if exc.status in {404, 410}:
+                return None
+            raise
+        data = None
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                candidate = json.loads(script.string or "")
+            except (ValueError, TypeError):
+                continue
+            if isinstance(candidate, dict) and candidate.get("@type") == "JobPosting":
+                data = candidate
+                break
+        if not data:
+            raise RequestError("Wellfound job page has no JobPosting data")
+        locations = data.get("jobLocation") or []
+        if isinstance(locations, dict):
+            locations = [locations]
+        places = []
+        for place in locations:
+            address = place.get("address") or {}
+            if not isinstance(address, dict):
+                continue
+            places.append(", ".join(str(address[key]) for key in
+                                    ("addressLocality", "addressRegion", "addressCountry") if address.get(key)))
+        salary = data.get("baseSalary") or {}
+        value = salary.get("value") or {}
+        if not isinstance(value, dict):
+            value = {}
+        posted = timestamp(data.get("datePosted"))
+        company = (data.get("hiringOrganization") or {}).get("name")
+        identifier = (data.get("identifier") or {}).get("value") or re.search(r"/jobs/(\d+)", url)[1]
+        return posting(
+            source, identifier, data.get("title"), text_list(*places), data.get("description"), url,
+            company=company, employment=clean_text(data.get("employmentType")),
+            workplace="Remote" if data.get("jobLocationType") == "TELECOMMUTE" else "",
+            activity_at=posted, activity_label="Wellfound listing date" if posted else "",
+            closes_at=timestamp(data.get("validThrough"), end_of_day=True),
+            salary=ranges([{"min": value.get("minValue"), "max": value.get("maxValue"),
+                            "currency": salary.get("currency"), "period": value.get("unitText")}]),
+            direct=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = list(pool.map(detail, sorted(links)))
+    return [job for job in jobs if job is not None]
+
+
+class InertiaPage(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.data = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.data is None:
+            self.data = dict(attrs).get("data-page")
+
+
+def yc_page(raw):
+    parser = InertiaPage()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    if not parser.data:
+        raise RequestError("YC company page has no embedded job data")
+    try:
+        return json.loads(parser.data)["props"]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RequestError("YC company page has invalid embedded job data") from exc
+
+
+def ycfull(source, http):
+    """Read the public YC directory and every hiring company's open-job list."""
+    directory = http.request("https://www.ycombinator.com/companies").decode("utf-8", errors="replace")
+    match = re.search(r"window\.AlgoliaOpts\s*=\s*(\{[^;]+\});", directory)
+    if not match:
+        raise RequestError("YC public directory search configuration is unavailable")
+    try:
+        options = json.loads(match[1])
+        app, key = options["app"], options["key"]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RequestError("YC public directory search configuration changed") from exc
+    if not re.fullmatch(r"[A-Z0-9]+", app) or not isinstance(key, str):
+        raise RequestError("YC public directory search configuration is invalid")
+    algolia_url = f"https://{app}-dsn.algolia.net/1/indexes/*/queries"
+
+    def search(params):
+        body = json.dumps({"requests": [{"indexName": "YCCompany_production",
+                                           "params": urlencode(params)}]}).encode()
+        raw = http.request(algolia_url, method="POST", body=body, headers={
+            "Content-Type": "application/json", "X-Algolia-Application-Id": app,
+            "X-Algolia-API-Key": key,
+        })
+        try:
+            return json.loads(raw)["results"][0]
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            raise RequestError("YC directory search returned an invalid result") from exc
+
+    base = {"query": "", "hitsPerPage": 1000,
+            "attributesToRetrieve": json.dumps(["name", "slug", "industry"])}
+    facets = search(base | {"hitsPerPage": 0, "facetFilters": json.dumps(["isHiring:true"]),
+                            "facets": json.dumps(["industry"])})
+    industries = (facets.get("facets") or {}).get("industry")
+    if not isinstance(industries, dict) or not industries:
+        raise RequestError("YC directory has no hiring-company facets")
+    companies = {}
+    for industry in industries:
+        page = search(base | {"facetFilters": json.dumps(["isHiring:true", f"industry:{industry}"])})
+        hits = page.get("hits")
+        if not isinstance(hits, list) or page.get("nbHits", 0) > 1000:
+            raise RequestError("YC directory company search is incomplete")
+        for company in hits:
+            slug = company.get("slug") if isinstance(company, dict) else ""
+            if isinstance(slug, str) and re.fullmatch(r"[a-z0-9-]+", slug):
+                companies[slug] = company
+    if not companies:
+        raise RequestError("YC directory returned no hiring companies")
+
+    def company_jobs(company):
+        url = f"https://www.workatastartup.com/companies/{company['slug']}"
+        try:
+            page = yc_page(http.request(url))
+        except RequestError as exc:
+            if exc.status in {404, 410}:
+                return [], None
+            return [], str(exc)
+        details = page.get("company") or {}
+        name = clean_text(details.get("name")) or company.get("name")
+        tech = clean_text(details.get("techDescriptionHtml"))
+        rows = []
+        for item in details.get("jobs") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                continue
+            location = clean_text(item.get("location"))
+            location = re.sub(r"(?<![A-Za-z,])\bCA\b(?=\s*(?:/|;|\)))", "Canada", location)
+            description = text_list(item.get("minExperience"), tech)
+            job_url = f"https://www.workatastartup.com/jobs/{item['id']}"
+            if re.search(r"\b(?:canada|ontario|toronto|waterloo|ottawa|kitchener|hamilton)\b", location, re.I):
+                try:
+                    full = (yc_page(http.request(job_url)).get("job") or {})
+                    description = text_list(item.get("minExperience"), full.get("descriptionHtml"),
+                                            *(full.get("skills") or [])) or description
+                except RequestError:
+                    pass
+            if item.get("title") and name:
+                rows.append(posting(
+                    source, item["id"], item.get("title"), location, description,
+                    job_url, company=name,
+                    employment=clean_text(item.get("jobType")), salary=clean_text(item.get("salaryRange")),
+                    workplace="Remote" if re.search(r"\bremote\b", location, re.I) else "", direct=False,
+                ))
+        return rows, None
+
+    failures = []
+    jobs = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for rows, error in pool.map(company_jobs, companies.values()):
+            if error:
+                failures.append(error)
+            for job in rows:
+                jobs[job.external_id] = job
+    if failures:
+        logging.warning('{"event":"yc_company_failures","count":%d}', len(failures))
+    if len(failures) > max(20, len(companies) // 10) or not jobs:
+        raise RequestError(f"YC company scan incomplete ({len(failures)} failures)")
+    return list(jobs.values())
+
+
 def jobicy(source, http):
     """Public seven-day remote feed; omitted jobs are not evidence of closure."""
     endpoint = "https://jobicy.com/api/jobs"
@@ -528,6 +854,10 @@ ADAPTERS = {
     "smartrecruiters": smartrecruiters,
     "rss": rss,
     "jobbank": jobbank,
+    "jobspy": jobspy_marketplace,
+    "linkedin": linkedin_public,
+    "wellfound": wellfound,
+    "ycfull": ycfull,
     "jobicy": jobicy,
     "hackernews": hackernews,
     "newgradgithub": newgradgithub,

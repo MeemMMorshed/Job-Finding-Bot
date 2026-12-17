@@ -28,6 +28,14 @@ def source_label(name):
         return "Open Jobs Data employer feed"
     if name.startswith("jobbank:"):
         return "Job Bank Canada"
+    if name.startswith("jobspy:"):
+        return name.split(":", 1)[1].replace("-", " ").title() + " live search"
+    if name.startswith("linkedin:"):
+        return "LinkedIn live search"
+    if name.startswith("wellfound:"):
+        return "Wellfound"
+    if name.startswith("ycfull:"):
+        return "YC Work at a Startup"
     if name.startswith("emailalerts:"):
         return "First-party job alert email"
     return name

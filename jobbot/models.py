@@ -91,8 +91,8 @@ def url_key(value):
         return ""
     if port and (parts.scheme, port) not in {("https", 443), ("http", 80)}:
         host = f"{host}:{port}"
-    tracking = {"source", "ref", "referrer", "fbclid", "gclid", "gh_src", "lever-source",
-                "lever-origin", "ashby_source", "tracking", "mc_cid", "mc_eid"}
+    tracking = {"source", "src", "posteddate", "ref", "referrer", "fbclid", "gclid", "gh_src",
+                "lever-source", "lever-origin", "ashby_source", "tracking", "mc_cid", "mc_eid"}
     query = sorted((key, val) for key, val in parse_qsl(parts.query, keep_blank_values=True)
                    if not key.casefold().startswith("utm_") and key.casefold() not in tracking)
     path = parts.path.rstrip("/")

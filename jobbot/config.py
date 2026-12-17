@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from .models import web_url
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "preferences.json"
-KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "bamboohr", "rss", "jobbank", "jobicy", "hackernews", "newgradgithub", "openjobsdata", "emailalerts"}
+KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "bamboohr", "rss", "jobbank", "jobicy", "hackernews", "newgradgithub", "openjobsdata", "emailalerts", "jobspy", "linkedin", "wellfound", "ycfull"}
 WEIGHTS = {"technical", "experience", "graduate", "start", "location", "recency", "posting_evidence"}
 
 
@@ -28,6 +28,7 @@ class Source:
     feeds_direct_links: bool = False
     feed_dates_are_original: bool = False
     minimum_poll_minutes: int = 0
+    queries: tuple = ()
 
     @property
     def name(self):
@@ -143,7 +144,11 @@ def load_preferences(path=None):
             if not row.get("enabled", True):
                 continue
             row = {key: value for key, value in row.items() if key != "enabled"}
-            source = Source(**({"complete": row["kind"] not in {"rss", "jobbank", "jobicy", "hackernews", "newgradgithub", "openjobsdata", "emailalerts"}} | row))
+            if "queries" in row:
+                if not isinstance(row["queries"], list):
+                    raise ValueError("Source queries must be a list")
+                row["queries"] = tuple(row["queries"])
+            source = Source(**({"complete": row["kind"] not in {"rss", "jobbank", "jobicy", "hackernews", "newgradgithub", "openjobsdata", "emailalerts", "jobspy", "linkedin", "wellfound", "ycfull"}} | row))
             if source.kind not in KINDS or not re.fullmatch(r"[A-Za-z0-9_.-]+", source.board):
                 raise ValueError("Invalid source kind or board identifier")
             if type(source.minimum_poll_minutes) is not int or not 0 <= source.minimum_poll_minutes <= 1440:
@@ -167,7 +172,21 @@ def load_preferences(path=None):
                 raise ValueError("Open Jobs Data requires the partial new-jobs feed")
             if source.kind == "emailalerts" and (source.board != "job-alerts" or source.complete):
                 raise ValueError("Email alerts require the partial job-alerts inbox source")
-            if source.kind not in {"rss", "jobbank", "jobicy", "hackernews", "newgradgithub", "openjobsdata", "emailalerts"} and (not isinstance(source.company, str) or not source.company.strip()):
+            if source.kind == "jobspy" and (source.board.split("-", 1)[0] not in {"indeed", "glassdoor", "google"} or source.complete):
+                raise ValueError("JobSpy needs an individual partial marketplace source")
+            if source.kind == "linkedin" and (source.complete or not re.fullmatch(r"(?:remote-)?[a-z]+(?:-[a-z]+){0,3}", source.board)):
+                raise ValueError("LinkedIn requires a partial source with a hyphenated search term")
+            if source.kind == "wellfound" and (source.board != "ontario" or source.complete):
+                raise ValueError("Wellfound needs the partial Ontario listing source")
+            if source.kind == "ycfull" and (source.board != "full" or source.complete):
+                raise ValueError("YC needs the partial full-board source")
+            if source.queries and (source.kind != "jobspy" or len(source.queries) > 12 or any(
+                not isinstance(query, str) or not query.strip() or len(query) > 100 for query in source.queries
+            )):
+                raise ValueError(f"Invalid search queries for {source.name}")
+            if source.kind == "jobspy" and not source.queries:
+                raise ValueError(f"{source.name} needs at least one search query")
+            if source.kind not in {"rss", "jobbank", "jobicy", "hackernews", "newgradgithub", "openjobsdata", "emailalerts", "jobspy", "linkedin", "wellfound", "ycfull"} and (not isinstance(source.company, str) or not source.company.strip()):
                 raise ValueError(f"{source.name} requires a company name")
             sources.append(source)
         if not sources or len({source.name.casefold() for source in sources}) != len(sources):
