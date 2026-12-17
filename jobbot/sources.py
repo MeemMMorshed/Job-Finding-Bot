@@ -9,6 +9,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
 from .http import RequestError
+from .alert_mail import emailalerts
 from .models import Posting, clean_text, normalized, stamp, timestamp, utcnow, web_url
 
 
@@ -325,6 +326,46 @@ def rss(source, http):
     return result
 
 
+def jobbank_summary(value, label):
+    match = re.search(r"<strong>\s*" + re.escape(label) + r":\s*</strong>\s*(.*?)(?:<br\s*/?>|$)",
+                      value, re.I | re.S)
+    return clean_text(match[1]) if match else ""
+
+
+def jobbank(source, http):
+    """Read Job Bank's public, paginated search feed with its robots crawl delay."""
+    endpoint = "https://www.jobbank.gc.ca/jobsearch/feed/jobSearchRSSfeed"
+    query = source.board.replace("-", " ")
+    result = {}
+    for page in range(1, 6):
+        url = endpoint + "?" + urlencode({"searchstring": query, "locationstring": "", "page": page})
+        http.check_robots(url)
+        entries = feed_rows(http.request(url))
+        for entry in entries:
+            title = entry.findtext("title")
+            summary = entry.findtext("summary") or ""
+            link = next((item.get("href") for item in entry.findall("link")
+                         if item.get("rel") == "alternate"), "")
+            link = web_url(link)
+            if not link or urlsplit(link).hostname != "www.jobbank.gc.ca" or not re.fullmatch(
+                r"/jobsearch/jobposting/\d+", urlsplit(link).path
+            ):
+                raise RequestError("Job Bank feed entry has an unexpected job link")
+            activity = feed_date(entry.findtext("updated"))
+            row = posting(
+                source, link.rsplit("/", 1)[-1], title, jobbank_summary(summary, "Location"), "", link,
+                company=jobbank_summary(summary, "Employer"),
+                salary=jobbank_summary(summary, "Salary"),
+                activity_at=activity, activity_label="Job Bank feed updated" if activity else "",
+                direct=False,
+            )
+            result[row.external_id] = row
+        if len(entries) < 100:
+            return list(result.values())
+    logging.warning('{"event":"source_truncated","source":"%s","pages":5}', source.name)
+    return list(result.values())
+
+
 def jobicy(source, http):
     """Public seven-day remote feed; omitted jobs are not evidence of closure."""
     endpoint = "https://jobicy.com/api/jobs"
@@ -486,10 +527,12 @@ ADAPTERS = {
     "bamboohr": bamboohr,
     "smartrecruiters": smartrecruiters,
     "rss": rss,
+    "jobbank": jobbank,
     "jobicy": jobicy,
     "hackernews": hackernews,
     "newgradgithub": newgradgithub,
     "openjobsdata": openjobsdata,
+    "emailalerts": emailalerts,
 }
 
 

@@ -9,6 +9,7 @@ import sqlite3
 import threading
 
 from .config import ConfigError, load_email, load_env, load_preferences
+from .alert_mail import parse_alert
 from .http import Http, RequestError
 from .mail import check_resend, coverage_notes, format_digest, queue_digest, resolve, send_due
 from .models import instant, stamp, utcnow
@@ -37,11 +38,19 @@ def main():
     receipt.add_argument("provider_id")
     backup = commands.add_parser("backup", help="Write a consistent SQLite backup")
     backup.add_argument("destination", type=Path)
+    alert_preview = commands.add_parser("parse-alert", help="Preview job links from an exported .eml alert")
+    alert_preview.add_argument("message", type=Path)
     args = parser.parse_args()
     logging.basicConfig(format="%(message)s", level=logging.INFO)
     try:
         load_env()
         prefs = load_preferences()
+        if args.command == "parse-alert":
+            raw = args.message.read_bytes()
+            if len(raw) > 2 * 1024 * 1024:
+                raise ConfigError("Alert message exceeds the 2 MB parsing limit")
+            print(json.dumps([job.data() for job in parse_alert(raw)], indent=2))
+            return 0
         email = load_email() if args.command in {"serve", "send-now", "receipt"} else None
         store = Store(os.environ.get("JOBBOT_DB") or "data/jobs.sqlite3")
         now = utcnow()

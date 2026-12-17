@@ -1,4 +1,5 @@
 from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, time, timedelta
 import email as email_parser
 from html.parser import HTMLParser
@@ -11,8 +12,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from jobbot.classify import classify, experience_from
+from jobbot.alert_mail import job_link, parse_alert
 from jobbot.config import ConfigError, EmailConfig, Source, load_email, load_preferences
-from jobbot.http import RequestError
+from jobbot.http import Http, RequestError
 from jobbot.mail import coverage_notes, format_digest, queue_digest, resolve, send_due, smtp_send
 from jobbot.models import Posting, stamp, url_key, utcnow
 from jobbot.service import discovery, next_slot, schedule, slots_between
@@ -72,7 +74,7 @@ class MatchingTests(unittest.TestCase):
                    description="Required qualifications\nFive years of industry experience.")
 
     def test_geography(self):
-        for place in ("Kingston", "Moosonee, ON", "Waterloo", "Sudbury, Ontario", "Toronto / Montréal",
+        for place in ("Kingston", "Moosonee, ON", "Mississauga (ON)", "Waterloo", "Sudbury, Ontario", "Toronto / Montréal",
                       "Remote, Canada", "Remote - Ontario, Canada", "North Bay"):
             with self.subTest(place=place):
                 self.check("Potential Match", location=place)
@@ -561,6 +563,134 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(jobs[0].activity_label, "Syndicated feed first seen")
         self.assertEqual(jobs[0].apply_url, "https://acme.myworkdayjobs.com/jobs/R100")
         self.assertFalse(jobs[0].direct)
+
+    def test_first_party_alert_email_extracts_link_and_keeps_location_unverified(self):
+        raw = (b"From: LinkedIn <jobalerts@linkedin.com>\n"
+               b"Date: Wed, 16 Dec 2026 12:00:00 +0000\n"
+               b"Subject: Software engineer jobs in Ontario\n"
+               b"Content-Type: text/html; charset=utf-8\n\n"
+               b'<a href="https://www.linkedin.com/jobs/search-results/?currentJobId=4503260914&amp;trackingId=abc">'
+               b'Junior Software Developer at Solace</a>')
+        rows = parse_alert(raw)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].posting_url, "https://www.linkedin.com/jobs/view/4503260914/")
+        self.assertEqual(rows[0].company, "Solace")
+        self.assertEqual(rows[0].original_at, "")
+        self.assertTrue(rows[0].alert_region)
+        match, exclusion = classify(rows[0], load_preferences(), NOW)
+        self.assertEqual(exclusion, "")
+        self.assertEqual(match.category, "Potential Match")
+        self.assertIn("unverified", match.explanation)
+        self.assertEqual(job_link("https://ca.indeed.com/rc/clk?jk=abc123&foo=bar"),
+                         ("Indeed", "https://ca.indeed.com/viewjob?jk=abc123"))
+        self.assertIsNone(job_link("https://www.linkedin.com.evil.example/jobs/view/4503260914"))
+
+    def test_alert_mailbox_fetch_deduplicates_repeated_job_emails(self):
+        raw = (b"Date: Wed, 16 Dec 2026 12:00:00 +0000\n"
+               b"Subject: Software jobs in Toronto\n"
+               b"Content-Type: text/html; charset=utf-8\n\n"
+               b'<a href="https://www.linkedin.com/jobs/view/4503260914/">'
+               b'Junior Software Developer at Solace</a>')
+        client = Mock()
+        client.select.return_value = ("OK", [b"1"])
+        client.uid.side_effect = [("OK", [b"1 2"]), ("OK", [(b"RFC822", raw)]),
+                                  ("OK", [(b"RFC822", raw)])]
+        env = {"ALERT_IMAP_HOST": "imap.gmail.com", "ALERT_IMAP_USER": "jobs@example.com",
+               "ALERT_IMAP_PASSWORD": "secret"}
+        with patch.dict(os.environ, env), patch("jobbot.alert_mail.imaplib.IMAP4_SSL", return_value=client):
+            rows = fetch(Source("emailalerts", "job-alerts", complete=False), None)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].alert_provider, "LinkedIn")
+        client.select.assert_called_once_with("INBOX", readonly=True)
+
+    def test_enabling_alert_mailbox_requires_credentials_at_startup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "alerts.json"
+            path.write_text(json.dumps({"sources": [{"kind": "emailalerts", "board": "job-alerts"}]}))
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ConfigError, "ALERT_IMAP_HOST"):
+                    load_preferences(path)
+            env = {"ALERT_IMAP_HOST": "imap.gmail.com", "ALERT_IMAP_USER": "jobs@example.com",
+                   "ALERT_IMAP_PASSWORD": "secret"}
+            with patch.dict(os.environ, env, clear=True):
+                prefs = load_preferences(path)
+            self.assertEqual(prefs.sources[0].name, "emailalerts:job-alerts")
+            self.assertFalse(prefs.sources[0].complete)
+
+    def test_alert_link_recognizes_requested_job_boards_only(self):
+        examples = {
+            "https://www.glassdoor.com/job-listing/software-developer-JV_IC2281069_KO0,18.htm": "Glassdoor",
+            "https://www.google.com/search?ibp=htl;jobs&htidocid=abc123": "Google Jobs",
+            "https://wellfound.com/jobs/123456-software-engineer": "Wellfound",
+            "https://www.jobbank.gc.ca/jobsearch/jobposting/12345678": "Job Bank",
+            "https://www.workatastartup.com/jobs/130698": "YC Work at a Startup",
+        }
+        for url, provider in examples.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(job_link(url)[0], provider)
+        self.assertIsNone(job_link("https://example.com/jobs/software-engineer"))
+        self.assertIsNone(job_link("https://www.google.com/search?ibp=htl;jobs&q=software+engineer"))
+
+    def test_alert_location_context_does_not_borrow_previous_job(self):
+        raw = (b"Date: Wed, 16 Dec 2026 12:00:00 +0000\n"
+               b"Subject: Software jobs in Ontario\n"
+               b"Content-Type: text/html; charset=utf-8\n\n"
+               b'<div><a href="https://www.linkedin.com/jobs/view/111/">'
+               b'Software Engineer at First</a> Toronto</div>'
+               b'<div><a href="https://www.linkedin.com/jobs/view/222/">'
+               b'Software Engineer at Second</a></div>')
+        rows = parse_alert(raw)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].location, "Toronto")
+        self.assertEqual(rows[1].location, "")
+        self.assertTrue(rows[1].alert_region)
+
+    def test_alert_with_missing_date_does_not_invent_posting_or_email_date(self):
+        raw = (b"Subject: Software jobs in Ontario\n"
+               b"Content-Type: text/html; charset=utf-8\n\n"
+               b'<a href="https://www.linkedin.com/jobs/view/111/">'
+               b'Software Engineer at Example</a>')
+        row = parse_alert(raw)[0]
+        self.assertEqual(row.original_at, "")
+        self.assertEqual(row.activity_at, "")
+
+    def test_live_job_bank_atom_feed_extracts_ontario_role(self):
+        xml = b'''<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"><entry>
+        <title type="html"><![CDATA[software engineer]]></title>
+        <link rel="alternate" type="text/html" href="https://www.jobbank.gc.ca/jobsearch/jobposting/50940864"/>
+        <id>https://www.jobbank.gc.ca/jobsearch/jobSearchRSSfeed?id=16b5cd6d</id>
+        <updated>2026-12-16T19:00:00Z</updated>
+        <summary type="html"><![CDATA[<strong>Job number:</strong> 16b5cd6d<br />
+        <strong>Location:</strong> Mississauga (ON)<br />
+        <strong>Employer:</strong> Fillware Technologies<br />
+        <strong>Salary:</strong> $202,216.56 annually]]></summary>
+        </entry></feed>'''
+        http = Mock()
+        http.request.return_value = xml
+        rows = fetch(Source("jobbank", "software", complete=False), http)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].company, "Fillware Technologies")
+        self.assertEqual(rows[0].location, "Mississauga (ON)")
+        self.assertEqual(rows[0].salary, "$202,216.56 annually")
+        self.assertEqual(rows[0].original_at, "")
+        self.assertEqual(rows[0].activity_label, "Job Bank feed updated")
+        self.assertTrue(http.check_robots.called)
+        self.assertIn("searchstring=software", http.request.call_args.args[0])
+
+    def test_job_bank_robots_delay_is_retained_for_future_requests(self):
+        http = Http()
+        with patch.object(http, "request", return_value=b"User-agent: *\nCrawl-delay: 5\n"):
+            http.check_robots("https://www.jobbank.gc.ca/jobsearch/feed/jobSearchRSSfeed")
+        self.assertEqual(http.host_spacings["www.jobbank.gc.ca"], 5)
+
+    def test_parallel_job_bank_sources_fetch_robots_once(self):
+        http = Http()
+        url = "https://www.jobbank.gc.ca/jobsearch/feed/jobSearchRSSfeed"
+        with patch.object(http, "request", return_value=b"User-agent: *\nCrawl-delay: 5\n") as request:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(http.check_robots, [url] * 4))
+        request.assert_called_once_with("https://www.jobbank.gc.ca/robots.txt")
 
     def test_configuration_requires_provider_credentials(self):
         with patch.dict(os.environ, {}, clear=True):

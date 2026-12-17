@@ -128,6 +128,8 @@ class Posting:
     requisition: str = ""
     direct: bool = True
     closed: bool = False
+    alert_region: bool = False
+    alert_provider: str = ""
 
     def data(self):
         return asdict(self)

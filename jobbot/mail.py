@@ -26,6 +26,10 @@ def source_label(name):
         return "grind.fyi Canada new-grad list"
     if name.startswith("openjobsdata:"):
         return "Open Jobs Data employer feed"
+    if name.startswith("jobbank:"):
+        return "Job Bank Canada"
+    if name.startswith("emailalerts:"):
+        return "First-party job alert email"
     return name
 
 
@@ -99,7 +103,10 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
                 ("Graduation eligibility", match["graduation"]),
                 ("Expected start", match["start"]),
                 ("Technologies", ", ".join(match["skills"])),
-                ("Source", ", ".join(source_label(s) for s in sources)),
+                ("Source", ", ".join(
+                    f"{job.get('alert_provider')} job alert" if s.startswith("emailalerts:") and
+                    job.get("alert_provider") else source_label(s) for s in sources
+                )),
             ]
             if job["activity_at"]:
                 values.insert(6, (job["activity_label"], show_time(job["activity_at"], prefs.timezone)

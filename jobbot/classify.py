@@ -146,7 +146,7 @@ def geography(job, places):
             if not re.search(r"\bcanada\b", text):
                 return False
         selectable = ontario_enabled and (
-            contains_phrase(text, "ontario") or re.search(r",\s*ON(?:\b|$)", segment)
+            contains_phrase(text, "ontario") or re.search(r"(?:,\s*ON\b|\(\s*ON\s*\))", segment)
             or segment.strip() == "ON"
             or re.search(r"\bON\s*[,(-]?\s*(?:CA|Canada)\b", segment)
         )
@@ -329,6 +329,11 @@ def classify(job, prefs, now):
             job.employment = label
             break
     location = geography(job, prefs.locations)
+    unverified_alert_location = bool(job.alert_provider)
+    if not location and not job.location and job.alert_region:
+        location = "Ontario-targeted alert; job location unverified"
+    elif location and job.alert_provider:
+        location = f"Alert email mentions {job.location}; posting location unverified"
     if not location:
         return None, "outside_ontario_or_remote_eligibility_unknown"
 
@@ -369,6 +374,8 @@ def classify(job, prefs, now):
         category = "Stretch Match"
     elif junior and not (graduation_years and not grad_match) and not (start_day and start_day < prefs.graduation_date):
         category = "Strong Match"
+    if unverified_alert_location and category == "Strong Match":
+        category = "Potential Match"
 
     factors = prefs.ranking_weights
     posted = observation_time(job.original_at or job.activity_at)

@@ -45,7 +45,9 @@ class Http:
         self.timeout = timeout
         self.spacing = spacing
         self.lock = threading.Lock()
+        self.robots_lock = threading.Lock()
         self.hosts = {}
+        self.host_spacings = {}
         self.robots_cache = {}
         self.opener = build_opener(NoRedirect)
 
@@ -55,7 +57,7 @@ class Http:
                 now = time.monotonic()
                 delay = self.hosts.get(host, 0) - now
                 if delay <= 0:
-                    self.hosts[host] = now + self.spacing
+                    self.hosts[host] = now + max(self.spacing, self.host_spacings.get(host, 0))
                     return
             if delay > 15:
                 raise RequestError("Host requested a cooldown", status=429, retry_after=int(delay) + 1)
@@ -108,17 +110,18 @@ class Http:
     def check_robots(self, url):
         parts = urlsplit(url)
         root = f"{parts.scheme}://{parts.netloc}"
-        if root not in self.robots_cache:
-            robots = RobotFileParser()
-            try:
-                raw = self.request(root + "/robots.txt")
-            except RequestError as exc:
-                if exc.status != 404:
-                    raise
-                raw = b""
-            robots.parse(raw.decode("utf-8", errors="replace").splitlines())
-            self.robots_cache[root] = robots
-        robots = self.robots_cache[root]
+        with self.robots_lock:
+            if root not in self.robots_cache:
+                robots = RobotFileParser()
+                try:
+                    raw = self.request(root + "/robots.txt")
+                except RequestError as exc:
+                    if exc.status != 404:
+                        raise
+                    raw = b""
+                robots.parse(raw.decode("utf-8", errors="replace").splitlines())
+                self.robots_cache[root] = robots
+            robots = self.robots_cache[root]
         if not robots.can_fetch(self.user_agent, url):
             raise RequestError("Feed path is disallowed by robots.txt")
         delay = robots.crawl_delay(self.user_agent) or robots.crawl_delay("*") or 0
@@ -128,5 +131,5 @@ class Http:
         if delay > self.spacing:
             with self.lock:
                 host = parts.hostname
-                if self.hosts.get(host, 0) > time.monotonic():
-                    self.hosts[host] = max(self.hosts[host], time.monotonic() + delay)
+                self.host_spacings[host] = max(self.host_spacings.get(host, 0), delay)
+                self.hosts[host] = max(self.hosts.get(host, 0), time.monotonic() + delay)

@@ -118,6 +118,15 @@
     {"kind": "hackernews", "board": "yc-jobs", "minimum_poll_minutes": 120},
     {"kind": "newgradgithub", "board": "canada", "minimum_poll_minutes": 120},
     {"kind": "openjobsdata", "board": "new-jobs", "minimum_poll_minutes": 360},
+    {"kind": "jobbank", "board": "software", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "developer", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "machine-learning", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "ai-engineer", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "data-engineer", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "devops", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "cloud-engineer", "minimum_poll_minutes": 120},
+    {"kind": "jobbank", "board": "qa-automation", "minimum_poll_minutes": 120},
+    {"kind": "emailalerts", "board": "job-alerts", "minimum_poll_minutes": 30, "enabled": false},
     {"kind": "rss", "board": "startupsnorth", "url": "https://startupsnorth.ca/feed.xml"},
     {"kind": "rss", "board": "new-grad-jobs", "url": "https://jobs.riteshrana.engineer/feed.xml", "feeds_direct_links": true}
   ]
