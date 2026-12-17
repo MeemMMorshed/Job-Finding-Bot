@@ -85,7 +85,8 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
                 ("Graduation eligibility", match["graduation"]),
                 ("Expected start", match["start"]),
                 ("Technologies", ", ".join(match["skills"])),
-                ("Source", ", ".join(sources)),
+                ("Source", ", ".join("Startup Jobs" if s.startswith("rss:startup-jobs-") else
+                                     "Jobicy" if s.startswith("jobicy:") else s for s in sources)),
             ]
             if job["activity_at"]:
                 values.insert(6, (job["activity_label"], show_time(job["activity_at"], prefs.timezone)

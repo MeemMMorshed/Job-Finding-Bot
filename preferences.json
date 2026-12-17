@@ -112,6 +112,9 @@
     {"kind": "smartrecruiters", "board": "CanadianBankNoteCompany", "company": "Canadian Bank Note Company"},
     {"kind": "smartrecruiters", "board": "adgagroupconsultantsinc1", "company": "ADGA Group"},
     {"kind": "smartrecruiters", "board": "SopraSteria1", "company": "Sopra Steria"},
+    {"kind": "rss", "board": "startup-jobs-engineering", "url": "https://startup.jobs/feeds/jobs?role=engineering", "minimum_poll_minutes": 15},
+    {"kind": "rss", "board": "startup-jobs-remote", "url": "https://startup.jobs/feeds/jobs?workplace=remote", "minimum_poll_minutes": 15},
+    {"kind": "jobicy", "board": "canada", "minimum_poll_minutes": 90},
     {"kind": "rss", "board": "startupsnorth", "url": "https://startupsnorth.ca/feed.xml"},
     {"kind": "rss", "board": "new-grad-jobs", "url": "https://jobs.riteshrana.engineer/feed.xml", "feeds_direct_links": true}
   ]

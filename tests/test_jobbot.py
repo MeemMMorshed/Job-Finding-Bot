@@ -473,6 +473,46 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(row.apply_url, "https://acme.example/jobs/510")
         self.assertEqual(row.original_at, "")
 
+    def test_startup_jobs_feed_uses_description_location_and_keeps_feed_date_distinct(self):
+        http = Mock()
+        http.request.return_value = b"""<rss version="2.0"><channel><item>
+            <title>Junior Software Engineer at Acme</title>
+            <link>https://startup.jobs/junior-software-engineer-acme-123?utm_source=rss</link>
+            <guid>https://startup.jobs/junior-software-engineer-acme-123</guid>
+            <description>Build developer tools with Python.&#10;&#10;Toronto, Canada &#183; $90,000 per year</description>
+            <category>Engineering</category>
+            <pubDate>Wed, 16 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"""
+        source = replace(RSS, board="startup-jobs-engineering",
+                         url="https://startup.jobs/feeds/jobs?role=engineering")
+        row = fetch(source, http)[0]
+        self.assertEqual(row.location, "Toronto, Canada")
+        self.assertEqual(row.original_at, "")
+        self.assertEqual(row.activity_label, "RSS publication date")
+        self.assertFalse(row.direct)
+        self.assertEqual(row.apply_url, "")
+
+    def test_jobicy_pages_are_remote_and_do_not_claim_original_dates_or_direct_apply(self):
+        http = Mock()
+        http.json.side_effect = [
+            {"success": True, "statusCode": 200, "jobCount": 1, "hasMore": True,
+             "nextCursor": "abc", "jobs": [{"id": 123, "jobTitle": "Software Engineer I",
+             "companyName": "Acme", "jobGeo": "Canada", "url": "https://jobicy.com/jobs/123",
+             "jobDescription": "<p>Build APIs</p>", "jobType": ["Full-Time"],
+             "pubDate": "2026-12-16T12:00:00+00:00"}]},
+            {"success": True, "statusCode": 200, "jobCount": 0, "hasMore": False,
+             "nextCursor": None, "jobs": []},
+        ]
+        source = Source("jobicy", "canada", complete=False, minimum_poll_minutes=90)
+        rows = fetch(source, http)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].location, "Canada")
+        self.assertEqual(rows[0].workplace, "Remote")
+        self.assertEqual(rows[0].original_at, "")
+        self.assertEqual(rows[0].activity_label, "Jobicy publication date")
+        self.assertFalse(rows[0].direct)
+        self.assertEqual(rows[0].apply_url, "")
+        self.assertIn("cursor=abc", http.json.call_args.args[0])
+
     def test_configuration_requires_provider_credentials(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ConfigError):

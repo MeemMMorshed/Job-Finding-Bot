@@ -293,6 +293,10 @@ def rss(source, http):
         activity = pub_date if not original else ""
         content = fields.get("encoded") or fields.get("description") or fields.get("content") or fields.get("summary") or ""
         location = fields.get("location") or fields.get("jobLocation") or fields.get("category") or ""
+        if source.board.startswith("startup-jobs-"):
+            # Startup Jobs puts the location on the last description line, not in an RSS field.
+            lines = clean_text(content).splitlines()
+            location = lines[-1].split(" · ", 1)[0].strip() if lines else ""
         # This public new-grad feed places the employer location in its summary.
         if not location and source.board == "new-grad-jobs":
             summary = re.fullmatch(r"New grad role at " + re.escape(company) + r" in (.+?)\. Category: (.+)",
@@ -320,6 +324,47 @@ def rss(source, http):
     return result
 
 
+def jobicy(source, http):
+    """Public seven-day remote feed; omitted jobs are not evidence of closure."""
+    endpoint = "https://jobicy.com/api/jobs"
+    result = []
+    seen = set()
+    cursor = ""
+    for _ in range(100):
+        params = {"count": 100, "geo": source.board}
+        if cursor:
+            params["cursor"] = cursor
+        payload = http.json(endpoint + "?" + urlencode(params))
+        if payload.get("success") is not True or payload.get("statusCode") != 200:
+            raise RequestError("Jobicy returned an unsuccessful feed response")
+        rows = listed(payload, "jobs")
+        if payload.get("jobCount") != len(rows):
+            raise RequestError("Jobicy feed count does not match page contents")
+        for row in rows:
+            identifier = row.get("id")
+            if identifier in seen:
+                raise RequestError("Jobicy pagination repeated a posting")
+            seen.add(identifier)
+            salary = ranges([{"min": row.get("salaryMin"), "max": row.get("salaryMax"),
+                              "currency": row.get("salaryCurrency"), "period": row.get("salaryPeriod")}])
+            published = timestamp(row.get("pubDate"))
+            result.append(posting(
+                source, identifier, row.get("jobTitle"), row.get("jobGeo"),
+                row.get("jobDescription") or row.get("jobExcerpt"), row.get("url"),
+                company=row.get("companyName"), workplace="Remote",
+                employment=text_list(*(row.get("jobType") or [])), salary=salary,
+                activity_at=published, activity_label="Jobicy publication date" if published else "",
+                closes_at=timestamp(row.get("expiryDate"), end_of_day=True), direct=False,
+            ))
+        if not payload.get("hasMore"):
+            return result
+        next_cursor = payload.get("nextCursor")
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            raise RequestError("Jobicy pagination is incomplete")
+        cursor = next_cursor
+    raise RequestError("Jobicy pagination safety limit exceeded")
+
+
 ADAPTERS = {
     "greenhouse": greenhouse,
     "lever": lever,
@@ -327,6 +372,7 @@ ADAPTERS = {
     "bamboohr": bamboohr,
     "smartrecruiters": smartrecruiters,
     "rss": rss,
+    "jobicy": jobicy,
 }
 
 
