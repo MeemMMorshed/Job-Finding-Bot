@@ -2,6 +2,17 @@
 
 A single-user service that finds open software engineering, AI, ML, data, cloud, DevOps, platform, and related roles across Ontario. It polls public feeds every 30 minutes by default and sends HTML and plain-text digests at 8 AM, noon, 6 PM, and 9 PM Toronto time, seven days a week. The default profile uses June 1, 2027 as the earliest available start. Set your actual availability in [preferences.json](preferences.json).
 
+## Free cloud hosting
+
+Run the bot on an **Oracle Cloud Always Free VM** and use **personal Gmail SMTP** for delivery. This setup needs no paid hosting, purchased domain, or subscription. Oracle requires a payment card for identity verification and may place a temporary authorization hold. Stay on the free account and choose resources labelled **Always Free Eligible** to stay within the permanent free allowance. Free VM capacity varies by region, and Oracle can reclaim idle instances. Keep a copy of the SQLite backup outside the VM. [Oracle Free Tier FAQ](https://www.oracle.com/cloud/free/faq/) · [Always Free resource limits](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
+
+1. In your OCI home region, create one Always Free Ubuntu 24.04 instance with the default boot drive. Choose `VM.Standard.A1.Flex` with 1 OCPU and 2 GB RAM or, if available, `VM.Standard.E2.1.Micro`. Use its public IP for SSH and outbound network access. The bot needs no public HTTP port. [Oracle instance setup](https://docs.oracle.com/en-us/iaas/Content/Compute/tutorials/first-linux-instance/overview.htm)
+2. Install Docker Engine and the Docker Compose plugin on the VM, then copy this repository to it. Follow [Docker setup](#docker-setup) to start the bot. [Docker’s Ubuntu installation guide](https://docs.docker.com/engine/install/ubuntu/)
+3. Enable two-step verification on your personal Gmail account and create an app password. Set `JOBBOT_EMAIL_FROM` and `SMTP_USER` to your Gmail address, `JOBBOT_EMAIL_TO` to the desired inbox, and `SMTP_PASSWORD` to the app password without spaces. Use Gmail’s TLS submission port 465 from the example. [Google app password setup](https://support.google.com/accounts/answer/185833) · [Gmail SMTP configuration](https://developers.google.com/workspace/gmail/imap/imap-smtp)
+4. Confirm that discovery completes with `docker compose exec jobbot python -m jobbot status`. To verify real delivery immediately, run `docker compose exec jobbot python -m jobbot send-now`. It sends to the configured address and reserves the jobs it includes. Otherwise, the scheduled digest runs automatically.
+
+The bot scans broadly in the background. The email counts only eligible, previously unsent jobs. By default it gives the **top five matches** full details and lists the remaining roles as compact application links. Set `digest_featured_limit` in [preferences.json](preferences.json) to adjust the amount of detail.
+
 ## Run locally
 
 Use Python 3.11 or later on macOS or Linux. No Python packages are required. For an initial source check and a preview, run these commands from the repository root.
@@ -32,15 +43,14 @@ Environment variables already exported in the process take precedence over the l
 
 `python3 -m jobbot send-now` sends a real digest and reserves the included jobs through the normal outbox. Use it after reviewing a preview if you want an immediate delivery check. `status` shows acceptance and the provider ID. For Resend, `python3 -m jobbot receipt <provider-id>` checks the provider’s latest delivery event.
 
-## Deployment
+## Docker setup
 
-One Linux VM with Docker and Compose is sufficient. A DigitalOcean Basic Droplet with 1 GiB RAM is listed at US$6/month before optional backups and taxes. Resend’s free tier covers four daily emails to one person under its published limits. A verified domain can add a separate cost if you need to purchase one. Use Resend HTTPS on DigitalOcean because Droplets block the standard SMTP ports. [Droplet pricing](https://www.digitalocean.com/pricing/droplets) · [Resend pricing](https://resend.com/pricing) · [DigitalOcean SMTP policy](https://docs.digitalocean.com/support/why-is-smtp-blocked/)
-
-1. Provision the Linux VM, install Docker Engine and the Compose plugin, and copy the repository to the VM. The service only makes outbound requests and needs no public application port.
-2. Create and fill `.env` as above. Edit `preferences.json` for any source or matching preferences.
-3. Run the following commands on the VM.
+Run these commands on the Always Free VM or a Linux host you already have.
 
 ```sh
+cp .env.example .env
+chmod 600 .env
+# Add the Gmail address, app password and recipient in .env.
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
@@ -48,7 +58,7 @@ docker compose logs --tail 100 jobbot
 docker compose exec jobbot python -m jobbot status
 ```
 
-The container restarts through host reboots, and the named `jobs` volume preserves the database and outbox. Run one replica on a single local volume. Use `docker compose restart jobbot` after editing preferences. Recreate the container with `docker compose up -d --force-recreate` after changing environment variables.
+The named `jobs` volume preserves SQLite state. Use one container replica. Run `docker compose restart jobbot` after editing preferences. Recreate the container with `docker compose up -d --force-recreate` after changing environment variables.
 
 ### Operations and backups
 
@@ -65,6 +75,7 @@ The container restarts through host reboots, and the named `jobs` volume preserv
 | Setting | Effect |
 | --- | --- |
 | `email_times`, `timezone` | Wall-clock delivery times and IANA timezone. The default is `America/Toronto`. A custom time in the spring-forward gap is skipped. A repeated fall-back time runs once. |
+| `digest_featured_limit` | Full-detail cards per digest. Defaults to five. Use `0` for an entirely compact digest or `null` to expand every match. Each digest still lists all eligible jobs and links. |
 | `discovery_minutes`, `retry_discovery_minutes`, `workers` | Normal and failed-source poll intervals and the worker pool size. Upstream cooldowns take precedence. |
 | `startup_lookback_hours`, `lookback_days` | Freshness windows. The first successful scan per source uses 24 hours by default. After that each source can surface previously unseen postings up to seven days old, which covers delayed indexing. |
 | `include_unknown_dates_on_first_scan` | Defaults to false so undated backlog does not flood the first email. A new source ID with no date can qualify on later scans. |
@@ -72,19 +83,20 @@ The container restarts through host reboots, and the named `jobs` volume preserv
 | `graduation_date`, `entry_years`, `stretch_years` | Availability and experience thresholds. Defaults allow 0–2 years and classify approximately three years as stretch. Level II roles can qualify and generally rank below equivalent junior roles. |
 | `role_categories`, `search_keywords`, `description_threshold` | Technical role phrases and description signals. The score orders matches within each category. It does not serve as an additional exclusion threshold. |
 | `locations` | City names and regions. Keep `Ontario` to enable province-wide coverage and Canada-wide remote eligibility. Your configured city aliases supplement the Ontario municipality dataset. Remote roles need a suitable workplace location or an eligibility statement. |
-| `include_contracts`, `duplicate_similarity`, `ranking_weights` | Include potentially full-time contracts, adjust description similarity, and change the weights for role, experience, graduate fit, start date, location, and recency. |
+| `include_contracts`, `duplicate_similarity`, `ranking_weights` | Include potentially full-time contracts, adjust description similarity, and change the weights for role, experience, graduate fit, start date, location, recency, and employer posting evidence. |
 
-For an employer feed, add an object with `kind`, `board`, and `company`. Use the employer’s actual public board identifier. For an authorized RSS or Atom source, provide `kind: "rss"`, a unique `board` name, and an HTTPS `url`. RSS entries should identify the employer and location. You can supply `company` for a single-employer feed, `feeds_direct_links` for a feed that links to employer postings, and `feed_dates_are_original` only when the publisher documents that meaning. Add `"enabled": false` to disable an entry. Source IDs and their configuration should stay stable across deployments.
+For an employer feed, add an object with `kind`, `board`, and `company`. Use the employer’s actual public board identifier. For an authorized RSS or Atom source, provide `kind: "rss"`, a unique `board` name, and an HTTPS `url`. RSS entries should identify the employer and location. You can supply `company` for a single-employer feed, `feeds_direct_links` for a feed that links to employer postings, and `feed_dates_are_original` only when the publisher documents that meaning. Use `minimum_poll_minutes` to lengthen one source's polling interval. Add `"enabled": false` to disable an entry. Source IDs and their configuration should stay stable across deployments.
 
 ## Source coverage and limitations
 
-The default list covers 40 employer boards and two syndicated feeds. Employer adapters use documented public read endpoints. The RSS adapter checks robots.txt and reads the advertised feed. No source uses authenticated scraping or CAPTCHAs. Feed availability and employer ATS migrations can change without notice.
+The default list covers 51 employer boards and two syndicated feeds. Employer adapters use public read endpoints. BambooHR uses the public data behind each participating employer’s careers page. The RSS adapter checks robots.txt and reads the advertised feed. No source uses authenticated scraping or CAPTCHAs. Feed availability and employer ATS migrations can change without notice.
 
 | Source | Access and limitations |
 | --- | --- |
 | Greenhouse | Public employer Job Board API. Uses first-published date when supplied and keeps update timestamps separate. Employer-specific custom fields and compensation vary. [Documentation](https://docs.greenhouse.io/job-board.html) |
 | Lever | Public employer Postings API for the US data region. Includes hosted job and application URLs. Record creation, when present, provides a separately labelled freshness signal. [Documentation](https://github.com/lever/postings-api) |
 | Ashby | Public listed postings with optional compensation. Ashby exposes last publication, which can reflect republication and is shown separately from the original date. [Documentation](https://developers.ashbyhq.com/docs/public-job-posting-api) |
+| BambooHR | Checks Solace’s public applicant-facing careers data with robots.txt enforcement. The posting record supplies the employer's date and active status where available. Polls hourly by default. [Solace careers board](https://solace.bamboohr.com/careers) |
 | SmartRecruiters | Public active postings and details, using the Canadian location filter. It can omit remotely eligible roles whose primary country is set elsewhere. [Documentation](https://developers.smartrecruiters.com/reference/v1listpostings) |
 | StartupsNorth | Public Canadian startup RSS. Its dates refer to feed entries and often have day precision. Descriptions are short and the link points to the startup board. [Publisher](https://startupsnorth.ca/about) · [Usage terms](https://startupsnorth.ca/terms) |
 | New Grad Jobs | Public new-grad RSS with international coverage, including Canadian entries. Parsed locations are screened for Ontario eligibility and the source’s classification does not establish employer eligibility. The global feed is capped by its publisher. [Canadian listings](https://jobs.riteshrana.engineer/jobs/in/canada/) · [RSS publisher](https://github.com/ambicuity/New-Grad-Jobs) |
@@ -99,7 +111,7 @@ Ontario municipality names are derived from the Government of Ontario’s May 20
 
 1. **Discover and normalize.** Workers fetch independent public job snapshots concurrently. Requests use timeouts, per-host pacing, and bounded retries. A failed or malformed response cannot mark the source’s records closed or reset the last success. A successful empty snapshot is recorded as a success.
 2. **Classify and identify.** Deterministic rules use titles, responsibilities, technologies, location, hard experience requirements, and explicit start-date evidence. Match explanations reflect those signals. Source IDs, cleaned URLs, requisition IDs, and description similarity link duplicate records. Shared titles alone are insufficient to merge employer postings. Sparse syndicated listings can match one unambiguous employer record. Ambiguous cases can remain separate. SQLite stores source records, canonical jobs, changes and removals, source executions, and digest reservations.
-3. **Schedule and deliver.** SQLite transactions reserve each job in one digest, and process locks prevent overlapping discovery and delivery on the same volume. The scheduler runs alongside discovery. It renders every eligible job in the digest, even when the result is long. Resend retries the identical message with the same idempotency key within a conservative 23-hour window. SMTP retries explicit temporary rejections, while an ambiguous disconnect after DATA requires reconciliation. Acceptance and inbox delivery are separate states. [Resend idempotency](https://resend.com/docs/dashboard/emails/idempotency-keys)
+3. **Schedule and deliver.** SQLite transactions reserve each job in one digest, and process locks prevent overlapping discovery and delivery on the same volume. The scheduler runs alongside discovery. It features the top ranked jobs and includes additional eligible jobs as compact links. Resend retries the identical message with the same idempotency key within a conservative 23-hour window. SMTP retries explicit temporary rejections, while an ambiguous disconnect after DATA requires reconciliation. Acceptance and inbox delivery are separate states. [Resend idempotency](https://resend.com/docs/dashboard/emails/idempotency-keys)
 4. **Operate and verify.** Docker packages the service for a single persistent VM. On-disk state, structured logs, preview, backups, status, and delivery reconciliation are available through the CLI. The standard library and single-node design keep cost and maintenance low. The trade-off is that a VM or attached disk failure pauses service until recovery.
 
 Availability comes from the latest employer snapshot, feed freshness, and any published closing date. A rolling RSS feed cannot reliably report a closed listing when an item drops off its page. Timestamp precision varies by source. The digest labels original publication, other source dates, and discovery separately. Missing fields are displayed as “Not specified.” A ranking label is an estimate based on public data, especially when the employer omits a start date or minimum requirements. Employer title, description and link accuracy remain upstream dependencies. No paid LLM is used.

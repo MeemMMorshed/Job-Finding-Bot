@@ -28,6 +28,7 @@ def discovery(store, prefs, http, *, force=False, now=None):
             completed = instant(state.get("completed_at"))
             cooldown = instant(state.get("retry_until"))
             interval = prefs.retry_discovery_minutes if state["state"] == "failed" else prefs.discovery_minutes
+            interval = max(interval, source.minimum_poll_minutes)
             if (not cooldown or now >= cooldown) and (force or not completed or now >= completed + timedelta(minutes=interval)):
                 due.append(source)
         if not due:

@@ -151,6 +151,56 @@ def ashby(source, http):
     return result
 
 
+def bamboohr(source, http):
+    # These are the employer's applicant-facing careers resources.
+    base = f"https://{source.board}.bamboohr.com/careers"
+    listing_url = f"{base}/list"
+    http.check_robots(listing_url)
+    index = http.json(listing_url)
+    rows = listed(index, "result")
+    if (index.get("meta") or {}).get("totalCount") != len(rows):
+        raise RequestError("BambooHR careers listing is incomplete")
+    result = []
+    for row in rows:
+        identifier = str(row.get("id", ""))
+        if not re.fullmatch(r"[0-9]+", identifier):
+            raise RequestError("BambooHR listing has an invalid posting ID")
+        url = f"{base}/{identifier}"
+        detail_url = f"{url}/detail"
+        http.check_robots(detail_url)
+        try:
+            detail = http.json(detail_url)["result"]["jobOpening"]
+        except RequestError as exc:
+            if exc.status in {404, 410}:
+                continue
+            raise
+        state = normalized(clean_text(detail.get("jobOpeningStatus")))
+        location = detail.get("location") or row.get("location") or {}
+        ats_location = detail.get("atsLocation") or row.get("atsLocation") or {}
+        place = ", ".join(filter(None, (
+            clean_text(ats_location.get("city") or location.get("city")),
+            clean_text(ats_location.get("province") or ats_location.get("state") or location.get("state")),
+            clean_text(ats_location.get("country") or location.get("addressCountry")),
+        )))
+        original = timestamp(detail.get("datePosted"))
+        location_type = detail.get("locationType")
+        if location_type is None:
+            location_type = row.get("locationType")
+        arrangement = {"0": "On-site", "1": "Remote", "2": "Hybrid"}.get(str(location_type), "")
+        if not arrangement and row.get("isRemote") in (True, "1"):
+            arrangement = "Remote"
+        compensation = detail.get("compensation")
+        result.append(posting(
+            source, identifier, detail.get("jobOpeningName") or row.get("jobOpeningName"),
+            place, detail.get("description"), url, workplace=arrangement,
+            employment=clean_text(detail.get("employmentStatusLabel") or row.get("employmentStatusLabel")),
+            original_at=original, original_precision="date" if len(original) == 10 else "timestamp" if original else "",
+            salary=clean_text(compensation) if isinstance(compensation, str) else "",
+            closed=bool(state and state != "open"),
+        ))
+    return result
+
+
 def smartrecruiters(source, http):
     endpoint = f"https://api.smartrecruiters.com/v1/companies/{source.board}/postings"
     result = []
@@ -274,6 +324,7 @@ ADAPTERS = {
     "greenhouse": greenhouse,
     "lever": lever,
     "ashby": ashby,
+    "bamboohr": bamboohr,
     "smartrecruiters": smartrecruiters,
     "rss": rss,
 }

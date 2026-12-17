@@ -93,6 +93,17 @@ class MatchingTests(unittest.TestCase):
         self.check("closed_or_expired", closes_at=stamp(NOW - timedelta(hours=1)))
         self.check("closed_or_expired", closed=True)
 
+    def test_employer_evidence_and_graduate_title_improve_ranking(self):
+        profile = dict(title="Junior Software Developer", location="Ottawa, Ontario")
+        direct, _ = classify(job(**profile), self.prefs, NOW)
+        mirror, _ = classify(job(**profile, direct=False, original_at="", description=""), self.prefs, NOW)
+        self.assertEqual((direct.category, mirror.category), ("Strong Match", "Strong Match"))
+        self.assertGreater(direct.score, mirror.score)
+        self.check("Strong Match", title="Software Engineer - Cloud - Graduate Level")
+        self.check("Potential Match", title="Software Engineer (New Grad 2026)")
+        self.check("Potential Match", title="Software Engineer",
+                   location="Ottawa Office", workplace="Hybrid")
+
     def test_urls(self):
         self.assertEqual(url_key("http://www.jobs.lever.co/acme/abc/apply?utm_medium=email"),
                          url_key("https://jobs.lever.co/acme/abc#heading"))
@@ -268,13 +279,24 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(state[LEVER.name]["retrieved"], 0)
         self.assertEqual(len(coverage_notes(self.store, self.prefs, now)), 1)
 
+    def test_slower_source_is_not_polled_on_the_normal_interval(self):
+        slow = replace(GH, minimum_poll_minutes=60)
+        prefs = replace(self.prefs, sources=(slow,))
+        self.store.ingest(slow, [], prefs, NOW)
+        with patch("jobbot.service.fetch", return_value=[]) as fetcher:
+            self.assertFalse(discovery(self.store, prefs, Mock(), now=NOW + timedelta(minutes=30)))
+            fetcher.assert_not_called()
+            self.assertTrue(discovery(self.store, prefs, Mock(), now=NOW + timedelta(minutes=61)))
+            fetcher.assert_called_once()
+
     def test_digest_handles_all_jobs_and_escapes_feed_content(self):
         self.store.ingest(GH, [job(str(i), company=f"Co {i}", title="Software Engineer")
                                for i in range(125)], self.prefs, NOW)
         jobs = self.candidates()
         self.assertEqual(len(jobs), 125)
         jobs[0][1]["title"] = '<img src="bad">'
-        payload = format_digest(jobs, NOW, self.prefs, ["Source failed"], MAIL.sender, MAIL.recipient)
+        prefs = replace(self.prefs, digest_featured_limit=None)
+        payload = format_digest(jobs, NOW, prefs, ["Source failed"], MAIL.sender, MAIL.recipient)
         self.assertIn("125 New Opportunities", payload["subject"])
         self.assertEqual(payload["html"].count("<article"), 125)
         self.assertIn("&lt;img", payload["html"])
@@ -282,6 +304,22 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("Source failed", payload["text"])
         self.assertIn("Not specified.", payload["text"])
         HTMLParser().feed(payload["html"])
+
+    def test_digest_features_five_and_links_every_other_match(self):
+        postings = [job(str(i), company=f"Company {i}") for i in range(9)]
+        postings[-1].title = "Junior Software Engineer"
+        self.store.ingest(GH, postings, self.prefs, NOW)
+        digest_id = self.queue()
+        with self.store.connect() as db:
+            payload = json.loads(db.execute("SELECT payload FROM digests WHERE id=?", (digest_id,)).fetchone()[0])
+            count = db.execute("SELECT COUNT(*) FROM digest_jobs WHERE digest_id=?", (digest_id,)).fetchone()[0]
+        self.assertEqual(count, 9)
+        self.assertEqual(payload["html"].count("<article"), 5)
+        self.assertIn("Top 5 matches", payload["text"])
+        self.assertIn("More matches (4)", payload["text"])
+        self.assertLess(payload["text"].index("Junior Software Engineer"), payload["text"].index("Potential Match"))
+        for posting in postings:
+            self.assertIn(posting.posting_url, payload["text"])
 
     def test_zero_results_and_unavailable_coverage_are_distinct(self):
         empty = format_digest([], NOW, self.prefs, [], MAIL.sender, MAIL.recipient)
@@ -337,6 +375,48 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(row.activity_label, "Ashby last published")
         self.assertEqual(row.workplace, "Remote")
         self.assertTrue(row.apply_url.endswith("/apply"))
+
+    def test_solace_bamboohr_opening_reaches_the_digest(self):
+        source = Source("bamboohr", "solace", "Solace", minimum_poll_minutes=60)
+        http = Mock()
+        http.json.side_effect = [
+            {"meta": {"totalCount": 1}, "result": [{"id": "841", "jobOpeningName": "Junior Software Developer"}]},
+            {"result": {"jobOpening": {
+                "jobOpeningName": "Junior Software Developer", "jobOpeningStatus": "Open",
+                "description": "<p>Develop Java services and React interfaces for the SaaS platform.</p>"
+                               "<p>Expected salary range: $85,000 to $105,000.</p>",
+                "location": {"city": "Ottawa", "state": "Ontario", "addressCountry": "Canada"},
+                "employmentStatusLabel": "Full-Time", "locationType": "2", "datePosted": "2026-12-16",
+            }}},
+        ]
+        jobs = fetch(source, http)
+        http.check_robots.assert_any_call("https://solace.bamboohr.com/careers/list")
+        http.check_robots.assert_any_call("https://solace.bamboohr.com/careers/841/detail")
+        prefs = replace(load_preferences(), sources=(source,))
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "jobs.sqlite3")
+            stats = store.ingest(source, jobs, prefs, NOW)
+            with store.connect() as db:
+                candidates = store.digest_candidates(db, prefs, NOW)
+            payload = format_digest(candidates, NOW, prefs, [], MAIL.sender, MAIL.recipient)
+        self.assertEqual(stats["new"], 1)
+        self.assertEqual(candidates[0][2]["category"], "Strong Match")
+        self.assertIn("https://solace.bamboohr.com/careers/841", payload["text"])
+        self.assertIn("Ottawa, Ontario, Canada", payload["text"])
+        self.assertIn("Hybrid", payload["text"])
+        self.assertIn("$85,000 to $105,000", payload["text"])
+
+    def test_bamboohr_incomplete_or_robot_denied_snapshot_raises(self):
+        source = Source("bamboohr", "solace", "Solace")
+        http = Mock()
+        http.json.return_value = {"meta": {"totalCount": 3}, "result": []}
+        with self.assertRaisesRegex(RequestError, "incomplete"):
+            fetch(source, http)
+        http.json.reset_mock()
+        http.check_robots.side_effect = RequestError("Disallowed by robots.txt")
+        with self.assertRaisesRegex(RequestError, "robots"):
+            fetch(source, http)
+        http.json.assert_not_called()
 
     def test_lever_pages_and_direct_apply(self):
         http = Mock()

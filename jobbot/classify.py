@@ -24,7 +24,7 @@ HIGH_LEVEL = re.compile(r"\b(?:engineer|developer|scientist|analyst|programmer) 
 LEVEL_TWO = re.compile(r"\b(?:(?:engineer|developer|scientist|analyst|programmer) (?:ii|[2])|level 2|"
                        r"sde ?2|intermediate|mid level)\b")
 EARLY = re.compile(r"\b(?:new grad(?:uate)?s?|recent grads?|recent graduates?|university graduates?|"
-                   r"early career|entry level|junior|jr|associate (?:software|developer|engineer|data)|"
+                   r"early career|entry level|graduate level|campus hire|junior|jr|associate (?:software|developer|engineer|data)|"
                    r"(?:engineer|developer|programmer|sde) (?:i|1)|graduate (?:software|engineer|developer))\b")
 TARGET_ROLE = re.compile(
     r"\b(?:programmer|sre|devops|sdet|mlops|qa engineer|quality automation|"
@@ -53,6 +53,7 @@ YEARS = re.compile(
 EXPLICIT_GRAD = re.compile(
     r"\b(?:class of 20\d{2}|20\d{2} (?:new )?grad(?:uate)?s?|"
     r"(?:graduat(?:e|es|ed|ing|ion)|degree completion)\b[^\n.!?]{0,65}?20\d{2}|"
+    r"(?:new |college |university )?grad(?:uate)?s?\s+(?:class of\s+)?20\d{2}|"
     r"new grad(?:uate)?s?|recent (?:college |university )?grad(?:uate)?s?|"
     r"university graduates?|early career program|graduate program)\b", re.I
 )
@@ -156,7 +157,7 @@ def geography(job, places):
         if re.search(r",\s*[A-Z]{2}\b", segment) and not re.search(r",\s*(?:ON|CA)\b", segment):
             return False
         for part in segment.split(","):
-            city = re.sub(r"\b(?:remote|hybrid|on ?site|or|canada)\b", " ", normalized(part))
+            city = re.sub(r"\b(?:remote|hybrid|on ?site|or|canada|office)\b", " ", normalized(part))
             city = " ".join(city.split())
             if city not in cities:
                 continue
@@ -379,6 +380,9 @@ def classify(job, prefs, now):
         + factors["start"] * (1 if start_day and start_day >= prefs.graduation_date else .5 if not start_day else 0)
         + factors["location"] * (1 if location == "Ontario location" else .9)
         + factors["recency"] * max(0, 1 - age / prefs.lookback_days)
+        + factors.get("posting_evidence", 0) * (
+            .55 * bool(job.direct) + .25 * bool(job.original_at) + .20 * bool(terms)
+        )
         - (factors["experience"] * .2 if level_two and not early_title else 0)
     )
     why = [f"Technical work in {role or ', '.join(terms[:3])}" if (role or terms) else "Technical engineering role",

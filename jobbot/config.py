@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 from .models import web_url
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "preferences.json"
-KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "rss"}
-WEIGHTS = {"technical", "experience", "graduate", "start", "location", "recency"}
+KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "bamboohr", "rss"}
+WEIGHTS = {"technical", "experience", "graduate", "start", "location", "recency", "posting_evidence"}
 
 
 class ConfigError(ValueError):
@@ -27,6 +27,7 @@ class Source:
     complete: bool = True
     feeds_direct_links: bool = False
     feed_dates_are_original: bool = False
+    minimum_poll_minutes: int = 0
 
     @property
     def name(self):
@@ -39,6 +40,7 @@ class Preferences:
     timezone: ZoneInfo
     email_times: tuple
     discovery_minutes: int
+    digest_featured_limit: int | None
     retry_discovery_minutes: int
     startup_lookback_hours: int
     lookback_days: int
@@ -121,6 +123,9 @@ def load_preferences(path=None):
             raise ValueError("stretch_years must be at least entry_years")
         if not 0.5 <= data["duplicate_similarity"] <= 1:
             raise ValueError("duplicate_similarity must be between 0.5 and 1")
+        featured = data["digest_featured_limit"]
+        if featured is not None and (type(featured) is not int or featured < 0):
+            raise ValueError("digest_featured_limit must be a nonnegative integer or null")
         for key in ("include_contracts", "include_unknown_dates_on_first_scan"):
             if type(data[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")
@@ -141,6 +146,10 @@ def load_preferences(path=None):
             source = Source(**({"complete": row["kind"] != "rss"} | row))
             if source.kind not in KINDS or not re.fullmatch(r"[A-Za-z0-9_.-]+", source.board):
                 raise ValueError("Invalid source kind or board identifier")
+            if type(source.minimum_poll_minutes) is not int or not 0 <= source.minimum_poll_minutes <= 1440:
+                raise ValueError(f"Invalid minimum_poll_minutes for {source.name}")
+            if source.kind == "bamboohr" and not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", source.board):
+                raise ValueError(f"{source.name} requires a BambooHR account subdomain")
             if any(type(value) is not bool for value in
                    (source.complete, source.feeds_direct_links, source.feed_dates_are_original)):
                 raise ValueError(f"Invalid feed flags for {source.name}")

@@ -3,6 +3,7 @@
   "timezone": "America/Toronto",
   "email_times": ["08:00", "12:00", "18:00", "21:00"],
   "discovery_minutes": 30,
+  "digest_featured_limit": 5,
   "retry_discovery_minutes": 10,
   "startup_lookback_hours": 24,
   "lookback_days": 7,
@@ -57,7 +58,7 @@
     "Woodbridge", "Thornhill", "Concord", "Maple", "Unionville", "Bolton", "Bradford"
   ],
   "ranking_weights": {
-    "technical": 36, "experience": 20, "graduate": 18, "start": 12, "location": 8, "recency": 6
+    "technical": 36, "experience": 20, "graduate": 18, "start": 12, "location": 8, "recency": 6, "posting_evidence": 9
   },
   "sources": [
     {"kind": "greenhouse", "board": "stripe", "company": "Stripe"},
@@ -100,6 +101,17 @@
     {"kind": "ashby", "board": "jobber", "company": "Jobber"},
     {"kind": "ashby", "board": "hopper", "company": "Hopper"},
     {"kind": "ashby", "board": "float", "company": "Float"},
+    {"kind": "bamboohr", "board": "solace", "company": "Solace", "minimum_poll_minutes": 60},
+    {"kind": "greenhouse", "board": "d2l", "company": "D2L"},
+    {"kind": "greenhouse", "board": "hootsuite", "company": "Hootsuite"},
+    {"kind": "lever", "board": "fullscript", "company": "Fullscript"},
+    {"kind": "ashby", "board": "solink", "company": "Solink"},
+    {"kind": "ashby", "board": "cerebras", "company": "Cerebras Systems"},
+    {"kind": "ashby", "board": "surveymonkey", "company": "SurveyMonkey"},
+    {"kind": "smartrecruiters", "board": "Assent", "company": "Assent"},
+    {"kind": "smartrecruiters", "board": "CanadianBankNoteCompany", "company": "Canadian Bank Note Company"},
+    {"kind": "smartrecruiters", "board": "adgagroupconsultantsinc1", "company": "ADGA Group"},
+    {"kind": "smartrecruiters", "board": "SopraSteria1", "company": "Sopra Steria"},
     {"kind": "rss", "board": "startupsnorth", "url": "https://startupsnorth.ca/feed.xml"},
     {"kind": "rss", "board": "new-grad-jobs", "url": "https://jobs.riteshrana.engineer/feed.xml", "feeds_direct_links": true}
   ]

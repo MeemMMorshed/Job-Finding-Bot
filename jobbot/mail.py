@@ -27,6 +27,8 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
     jobs = sorted(jobs, key=lambda item: (MATCHES.index(item[2]["category"]), -item[2]["score"],
                                          item[1]["title"].casefold(), item[0]))
     counts = Counter(match["category"] for _, _, match, _, _ in jobs)
+    limit = len(jobs) if prefs.digest_featured_limit is None else prefs.digest_featured_limit
+    featured, remaining = jobs[:limit], jobs[limit:]
     local = slot.astimezone(prefs.timezone)
     hour = (local.strftime("%I").lstrip("0") or "12") + (local.strftime(":%M") if local.minute else "")
     label = f"{local:%B} {local.day}, {hour} {local:%p}"
@@ -55,8 +57,11 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
         plain.extend(["", "Source coverage"] + [f"- {line}" for line in coverage])
         html.append("<h2 style=\"font-size:18px\">Source coverage</h2><ul>" +
                     "".join(f"<li>{escape(line)}</li>" for line in coverage) + "</ul>")
+    if featured and remaining:
+        plain.extend(["", f"Top {len(featured)} matches"])
+        html.append(f'<h2 style="font-size:21px;margin:24px 0 8px">Top {len(featured)} matches</h2>')
     for group in MATCHES:
-        group_jobs = [item for item in jobs if item[2]["category"] == group]
+        group_jobs = [item for item in featured if item[2]["category"] == group]
         if not group_jobs:
             continue
         plain.extend(["", f"{group} ({len(group_jobs)})"])
@@ -108,6 +113,16 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
             if original_url and original_url != url:
                 html.append(f' <a href="{escape(original_url, quote=True)}" style="color:#14577b">Original listing</a>')
             html.append("</article>")
+    if remaining:
+        plain.extend(["", f"More matches ({len(remaining)})"])
+        html.append(f'<h2 style="font-size:20px;margin:24px 0 8px">More matches ({len(remaining)})</h2><ul>')
+        for _, job, match, _, _ in remaining:
+            url = web_url(job["apply_url"]) or web_url(job["posting_url"])
+            context = f'{job["company"]} · {job["location"] or UNKNOWN} · {match["category"]}'
+            plain.append(f'- {job["title"]} · {context} · {url}')
+            html.append(f'<li style="margin-bottom:9px;overflow-wrap:anywhere"><a href="{escape(url, quote=True)}" '
+                        f'style="color:#14577b">{escape(job["title"])}</a> · {escape(context)}</li>')
+        html.append("</ul>")
     html.append("</main></body></html>")
     return {"from": sender, "to": [recipient], "subject": subject, "text": "\n".join(plain), "html": "".join(html)}
 
@@ -115,14 +130,16 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
 def coverage_notes(store, prefs, now):
     notes = []
     states = store.source_states(source.name for source in prefs.sources)
-    for name, state in states.items():
+    for source in prefs.sources:
+        name, state = source.name, states[source.name]
         last_success = state["last_success"]
+        interval = max(prefs.discovery_minutes, source.minimum_poll_minutes)
         if state["state"] == "never_run":
             notes.append(f"{name} has yet to complete a search.")
         elif state["state"] == "failed":
             suffix = f" Last success {show_time(last_success, prefs.timezone)}." if last_success else ""
             notes.append(f"{name} failed ({state['error']}).{suffix}")
-        elif instant(last_success) < now - timedelta(minutes=2 * prefs.discovery_minutes):
+        elif instant(last_success) < now - timedelta(minutes=2 * interval):
             notes.append(f"{name} coverage may be stale. Last success {show_time(last_success, prefs.timezone)}.")
     return notes
 
