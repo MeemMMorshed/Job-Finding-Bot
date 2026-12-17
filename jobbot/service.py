@@ -51,7 +51,7 @@ def discovery(store, prefs, http, *, force=False, now=None):
             feeds = []
             for task in as_completed(tasks):
                 source = tasks[task]
-                if source.kind == "rss":
+                if not source.complete:
                     feeds.append((source, task))
                 else:
                     record(source, task)

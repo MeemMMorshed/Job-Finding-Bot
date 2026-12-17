@@ -24,6 +24,8 @@ def source_label(name):
         return "YC startups via Hacker News"
     if name.startswith("newgradgithub:"):
         return "grind.fyi Canada new-grad list"
+    if name.startswith("openjobsdata:"):
+        return "Open Jobs Data employer feed"
     return name
 
 

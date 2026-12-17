@@ -117,6 +117,7 @@
     {"kind": "jobicy", "board": "canada", "minimum_poll_minutes": 90},
     {"kind": "hackernews", "board": "yc-jobs", "minimum_poll_minutes": 120},
     {"kind": "newgradgithub", "board": "canada", "minimum_poll_minutes": 120},
+    {"kind": "openjobsdata", "board": "new-jobs", "minimum_poll_minutes": 360},
     {"kind": "rss", "board": "startupsnorth", "url": "https://startupsnorth.ca/feed.xml"},
     {"kind": "rss", "board": "new-grad-jobs", "url": "https://jobs.riteshrana.engineer/feed.xml", "feeds_direct_links": true}
   ]

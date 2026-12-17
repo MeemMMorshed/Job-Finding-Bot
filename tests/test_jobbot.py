@@ -541,6 +541,27 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(jobs[0].original_at, "")
         http.check_robots.assert_called_once()
 
+    def test_open_jobs_dataset_keeps_workday_first_seen_separate_from_posting_date(self):
+        http = Mock()
+        http.json.return_value = [
+            {"platform": "workday", "company": "Acme", "jobId": "R100", "title": "Junior Developer",
+             "locations": ["Toronto, ON"], "isRemote": False, "employmentType": "Full-time",
+             "applyUrl": "https://acme.myworkdayjobs.com/jobs/R100",
+             "postedAt": None, "firstSeenAt": "2026-12-16T12:00:00Z"},
+            {"platform": "workday", "company": "Broken", "jobId": None, "title": None,
+             "locations": [], "applyUrl": "https://broken.myworkdayjobs.com/undefined"},
+        ]
+        source = Source("openjobsdata", "new-jobs", complete=False)
+        with self.assertLogs(level="WARNING"):
+            jobs = fetch(source, http)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].company, "Acme")
+        self.assertEqual(jobs[0].location, "Toronto, ON")
+        self.assertEqual(jobs[0].original_at, "")
+        self.assertEqual(jobs[0].activity_label, "Syndicated feed first seen")
+        self.assertEqual(jobs[0].apply_url, "https://acme.myworkdayjobs.com/jobs/R100")
+        self.assertFalse(jobs[0].direct)
+
     def test_configuration_requires_provider_credentials(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ConfigError):

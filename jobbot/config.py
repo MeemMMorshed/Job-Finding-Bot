@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from .models import web_url
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "preferences.json"
-KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "bamboohr", "rss", "jobicy", "hackernews", "newgradgithub"}
+KINDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "bamboohr", "rss", "jobicy", "hackernews", "newgradgithub", "openjobsdata"}
 WEIGHTS = {"technical", "experience", "graduate", "start", "location", "recency", "posting_evidence"}
 
 
@@ -143,7 +143,7 @@ def load_preferences(path=None):
             if not row.get("enabled", True):
                 continue
             row = {key: value for key, value in row.items() if key != "enabled"}
-            source = Source(**({"complete": row["kind"] not in {"rss", "jobicy", "hackernews", "newgradgithub"}} | row))
+            source = Source(**({"complete": row["kind"] not in {"rss", "jobicy", "hackernews", "newgradgithub", "openjobsdata"}} | row))
             if source.kind not in KINDS or not re.fullmatch(r"[A-Za-z0-9_.-]+", source.board):
                 raise ValueError("Invalid source kind or board identifier")
             if type(source.minimum_poll_minutes) is not int or not 0 <= source.minimum_poll_minutes <= 1440:
@@ -161,7 +161,9 @@ def load_preferences(path=None):
                 raise ValueError("Hacker News requires the partial YC jobs feed")
             if source.kind == "newgradgithub" and (source.board != "canada" or source.complete):
                 raise ValueError("New-grad GitHub requires the partial Canada feed")
-            if source.kind not in {"rss", "jobicy", "hackernews", "newgradgithub"} and (not isinstance(source.company, str) or not source.company.strip()):
+            if source.kind == "openjobsdata" and (source.board != "new-jobs" or source.complete):
+                raise ValueError("Open Jobs Data requires the partial new-jobs feed")
+            if source.kind not in {"rss", "jobicy", "hackernews", "newgradgithub", "openjobsdata"} and (not isinstance(source.company, str) or not source.company.strip()):
                 raise ValueError(f"{source.name} requires a company name")
             sources.append(source)
         if not sources or len({source.name.casefold() for source in sources}) != len(sources):

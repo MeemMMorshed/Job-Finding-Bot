@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from html import unescape
 from email.utils import parsedate_to_datetime
+import logging
 import re
 from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree as ET
@@ -442,6 +443,42 @@ def newgradgithub(source, http):
     return result
 
 
+def openjobsdata(source, http):
+    """Daily newly seen ATS jobs from a public, employer-linked dataset."""
+    url = "https://raw.githubusercontent.com/ConorsCode/open-jobs-data/main/data/new-jobs.json"
+    http.check_robots(url)
+    rows = listed(http.json(url))
+    result = []
+    invalid = 0
+    for row in rows:
+        platform = clean_text(row.get("platform"))
+        company = clean_text(row.get("company"))
+        job_id = row.get("jobId")
+        apply_url = web_url(row.get("applyUrl"))
+        if not platform or not company or not job_id or not row.get("title") or not apply_url or "undefined" in apply_url:
+            invalid += 1
+            continue
+        locations = row.get("locations") or []
+        if not isinstance(locations, list) or any(not isinstance(place, str) for place in locations):
+            raise RequestError("Open Jobs Data row has invalid locations")
+        original = timestamp(row.get("postedAt"))
+        first_seen = timestamp(row.get("firstSeenAt"))
+        result.append(posting(
+            source, f"{platform}:{company}:{job_id}", row.get("title"), text_list(*locations),
+            text_list(row.get("department")), apply_url, company=company, apply_url=apply_url,
+            workplace="Remote" if row.get("isRemote") is True else "",
+            employment=clean_text(row.get("employmentType")), original_at=original,
+            original_precision="date" if len(original) == 10 else "timestamp" if original else "",
+            activity_at=first_seen, activity_label="Syndicated feed first seen" if first_seen else "",
+            direct=False,
+        ))
+    if invalid:
+        logging.warning('{"event":"source_rows_skipped","source":"openjobsdata:new-jobs","count":%d}', invalid)
+    if rows and not result:
+        raise RequestError("Open Jobs Data has no valid employer postings")
+    return result
+
+
 ADAPTERS = {
     "greenhouse": greenhouse,
     "lever": lever,
@@ -452,6 +489,7 @@ ADAPTERS = {
     "jobicy": jobicy,
     "hackernews": hackernews,
     "newgradgithub": newgradgithub,
+    "openjobsdata": openjobsdata,
 }
 
 
