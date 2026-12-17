@@ -1,6 +1,6 @@
 """Adapters for public employer APIs and documented RSS/Atom feeds."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html import unescape
 from email.utils import parsedate_to_datetime
 import re
@@ -8,7 +8,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
 from .http import RequestError
-from .models import Posting, clean_text, normalized, stamp, timestamp, web_url
+from .models import Posting, clean_text, normalized, stamp, timestamp, utcnow, web_url
 
 
 def text_list(*values):
@@ -365,6 +365,83 @@ def jobicy(source, http):
     raise RequestError("Jobicy pagination safety limit exceeded")
 
 
+def hackernews(source, http):
+    """YC startup ads explicitly published through the official Hacker News API."""
+    base = "https://hacker-news.firebaseio.com/v0"
+    ids = http.json(base + "/jobstories.json")
+    if not isinstance(ids, list) or any(type(identifier) is not int for identifier in ids):
+        raise RequestError("Unexpected Hacker News job ID list")
+    result = []
+    cutoff = utcnow() - timedelta(days=14)
+    for identifier in ids:
+        row = http.json(f"{base}/item/{identifier}.json")
+        if not isinstance(row, dict) or row.get("id") != identifier:
+            raise RequestError("Hacker News job record is missing or invalid")
+        if row.get("deleted") or row.get("dead"):
+            continue
+        created = row.get("time")
+        if type(created) is not int or created <= 0:
+            raise RequestError("Hacker News job record has no valid date")
+        instant = datetime.fromtimestamp(created, UTC)
+        if instant < cutoff:
+            break
+        headline = clean_text(row.get("title"))
+        body = clean_text(row.get("text"))
+        hiring = re.search(r"\s+(?:is\s+)?hiring\s+(?:a|an|for)\s+", headline, re.I)
+        if not hiring:
+            continue
+        company, role = headline[:hiring.start()], headline[hiring.end():]
+        company = re.sub(r"\s*\(YC\s+[^)]*\)", "", company, flags=re.I).strip()
+        if not re.search(r"\bYC\s+[A-Z]\d{2,4}\b", headline, re.I):
+            continue
+        evidence = headline + "\n" + body
+        place = next((name for name in ("Toronto", "Ottawa", "Waterloo", "Kitchener", "Ontario", "Canada")
+                      if re.search(r"\b" + name + r"\b", evidence, re.I)), "")
+        if place and re.search(r"\bremote\b", evidence, re.I):
+            place = "Remote, " + place
+        url = web_url(row.get("url")) or f"https://news.ycombinator.com/item?id={identifier}"
+        result.append(posting(source, identifier, role, place, body or headline, url,
+                              company=company, activity_at=stamp(instant),
+                              activity_label="Hacker News submission date", direct=False))
+    return result
+
+
+def newgradgithub(source, http):
+    """Daily public Canada new-grad list; extracted dates are not employer post dates."""
+    url = "https://raw.githubusercontent.com/grind-fyi/Software-NewGrad-Canada/master/README.md"
+    http.check_robots(url)
+    raw = http.request(url).decode("utf-8")
+    if "## All Postings" not in raw or "| Company | Role | Location | Extracted |" not in raw:
+        raise RequestError("New-grad list format changed")
+    result = []
+    seen = set()
+    for line in raw.splitlines():
+        if not line.startswith("|"):
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) != 7:
+            continue
+        _, _, company, role, location, extracted, _ = parts
+        match = re.fullmatch(r"\[(.+?)\]\((https://[^\s)]+)\)", role)
+        if not match or company.casefold() == "company unavailable":
+            continue
+        link = web_url(match[2])
+        if not link or link in seen:
+            continue
+        seen.add(link)
+        activity = timestamp(extracted)
+        if not activity:
+            raise RequestError("New-grad list has an invalid extraction date")
+        result.append(posting(
+            source, link, match[1], location, "Listed in a Canadian new-grad software jobs feed.", link,
+            company=company.strip("*"), workplace="Remote" if re.search(r"\bremote\b", location, re.I) else "",
+            activity_at=activity, activity_label="New-grad feed extraction date", direct=False,
+        ))
+    if not result:
+        raise RequestError("New-grad list has no readable postings")
+    return result
+
+
 ADAPTERS = {
     "greenhouse": greenhouse,
     "lever": lever,
@@ -373,6 +450,8 @@ ADAPTERS = {
     "smartrecruiters": smartrecruiters,
     "rss": rss,
     "jobicy": jobicy,
+    "hackernews": hackernews,
+    "newgradgithub": newgradgithub,
 }
 
 

@@ -115,6 +115,8 @@
     {"kind": "rss", "board": "startup-jobs-engineering", "url": "https://startup.jobs/feeds/jobs?role=engineering", "minimum_poll_minutes": 15},
     {"kind": "rss", "board": "startup-jobs-remote", "url": "https://startup.jobs/feeds/jobs?workplace=remote", "minimum_poll_minutes": 15},
     {"kind": "jobicy", "board": "canada", "minimum_poll_minutes": 90},
+    {"kind": "hackernews", "board": "yc-jobs", "minimum_poll_minutes": 120},
+    {"kind": "newgradgithub", "board": "canada", "minimum_poll_minutes": 120},
     {"kind": "rss", "board": "startupsnorth", "url": "https://startupsnorth.ca/feed.xml"},
     {"kind": "rss", "board": "new-grad-jobs", "url": "https://jobs.riteshrana.engineer/feed.xml", "feeds_direct_links": true}
   ]

@@ -14,7 +14,7 @@ from jobbot.classify import classify, experience_from
 from jobbot.config import ConfigError, EmailConfig, Source, load_email, load_preferences
 from jobbot.http import RequestError
 from jobbot.mail import coverage_notes, format_digest, queue_digest, resolve, send_due, smtp_send
-from jobbot.models import Posting, stamp, url_key
+from jobbot.models import Posting, stamp, url_key, utcnow
 from jobbot.service import discovery, next_slot, schedule, slots_between
 from jobbot.sources import fetch
 from jobbot.store import Store
@@ -512,6 +512,34 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(rows[0].direct)
         self.assertEqual(rows[0].apply_url, "")
         self.assertIn("cursor=abc", http.json.call_args.args[0])
+
+    def test_yc_hacker_news_job_ad_is_partial_and_preserves_submission_date(self):
+        http = Mock()
+        http.json.side_effect = [[123], {"id": 123, "type": "job", "time": int(utcnow().timestamp()),
+            "title": "Acme (YC W26) Is Hiring a Junior Software Engineer in Toronto",
+            "url": "https://jobs.ashbyhq.com/acme/123", "text": "<p>Build APIs in Toronto.</p>"}]
+        source = Source("hackernews", "yc-jobs", complete=False)
+        jobs = fetch(source, http)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].company, "Acme")
+        self.assertEqual(jobs[0].location, "Toronto")
+        self.assertEqual(jobs[0].activity_label, "Hacker News submission date")
+        self.assertEqual(jobs[0].original_at, "")
+
+    def test_canadian_new_grad_list_deduplicates_featured_rows_and_labels_dates(self):
+        http = Mock()
+        row = ("| ⭐ | Acme | [Junior Software Engineer](https://grind.fyi/j?t=abc) | "
+               "Remote, Canada | 2026-12-16 |")
+        http.request.return_value = ("## All Postings\n| Company | Role | Location | Extracted |\n"
+                                     + row + "\n" + row).encode()
+        source = Source("newgradgithub", "canada", complete=False)
+        jobs = fetch(source, http)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].company, "Acme")
+        self.assertEqual(jobs[0].location, "Remote, Canada")
+        self.assertEqual(jobs[0].activity_at, "2026-12-16")
+        self.assertEqual(jobs[0].original_at, "")
+        http.check_robots.assert_called_once()
 
     def test_configuration_requires_provider_credentials(self):
         with patch.dict(os.environ, {}, clear=True):

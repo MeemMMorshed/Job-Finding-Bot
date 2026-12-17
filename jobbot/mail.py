@@ -15,6 +15,18 @@ from .store import dumps
 UNKNOWN = "Not specified."
 
 
+def source_label(name):
+    if name.startswith("rss:startup-jobs-"):
+        return "Startup Jobs"
+    if name.startswith("jobicy:"):
+        return "Jobicy"
+    if name.startswith("hackernews:"):
+        return "YC startups via Hacker News"
+    if name.startswith("newgradgithub:"):
+        return "grind.fyi Canada new-grad list"
+    return name
+
+
 def show_time(value, zone):
     if not value:
         return UNKNOWN
@@ -85,8 +97,7 @@ def format_digest(jobs, slot, prefs, coverage, sender, recipient):
                 ("Graduation eligibility", match["graduation"]),
                 ("Expected start", match["start"]),
                 ("Technologies", ", ".join(match["skills"])),
-                ("Source", ", ".join("Startup Jobs" if s.startswith("rss:startup-jobs-") else
-                                     "Jobicy" if s.startswith("jobicy:") else s for s in sources)),
+                ("Source", ", ".join(source_label(s) for s in sources)),
             ]
             if job["activity_at"]:
                 values.insert(6, (job["activity_label"], show_time(job["activity_at"], prefs.timezone)
