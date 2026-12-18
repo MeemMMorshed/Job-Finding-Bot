@@ -11,6 +11,7 @@ import re
 import ssl
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .config import alert_imap_settings
 from .http import RequestError
 from .models import Posting, clean_text, stamp, url_key, utcnow, web_url
 
@@ -167,9 +168,7 @@ def parse_alert(raw):
 
 
 def emailalerts(source, _http):
-    host = os.environ["ALERT_IMAP_HOST"]
-    user = os.environ["ALERT_IMAP_USER"]
-    password = os.environ["ALERT_IMAP_PASSWORD"]
+    host, user, password = alert_imap_settings()
     port = int(os.environ.get("ALERT_IMAP_PORT", "993"))
     folder = os.environ.get("ALERT_IMAP_FOLDER", "INBOX")
     since = (utcnow() - timedelta(days=7)).strftime("%d-%b-%Y")

@@ -84,6 +84,8 @@ class Http:
             except HTTPError as exc:
                 status = exc.code
                 retry_after = retry_seconds(exc.headers.get("Retry-After"))
+                if status == 429 and (host == "linkedin.com" or host.endswith(".linkedin.com")):
+                    retry_after = max(retry_after, 3600)
                 exc.close()
                 if retry_after:
                     with self.lock:

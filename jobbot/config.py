@@ -90,6 +90,19 @@ def load_env():
         os.environ.setdefault(key.strip(), value)
 
 
+def alert_imap_settings():
+    """Use an explicit alert inbox, or the configured Gmail sender mailbox."""
+    gmail_sender = os.environ.get("SMTP_HOST", "smtp.gmail.com").casefold() == "smtp.gmail.com"
+    host = os.environ.get("ALERT_IMAP_HOST", "") or ("imap.gmail.com" if gmail_sender else "")
+    if host.casefold() == "imap.gmail.com" and gmail_sender:
+        user = os.environ.get("ALERT_IMAP_USER") or os.environ.get("SMTP_USER", "")
+        password = os.environ.get("ALERT_IMAP_PASSWORD") or os.environ.get("SMTP_PASSWORD", "")
+    else:
+        user = os.environ.get("ALERT_IMAP_USER", "")
+        password = os.environ.get("ALERT_IMAP_PASSWORD", "")
+    return host.strip(), user.strip(), password.strip()
+
+
 def load_preferences(path=None):
     path = Path(path or os.environ.get("JOBBOT_CONFIG", DEFAULT_CONFIG))
     try:
@@ -137,8 +150,13 @@ def load_preferences(path=None):
             ):
                 raise ValueError(f"{key} must be a nonempty list of strings")
             data[key] = tuple(dict.fromkeys(value.strip() for value in values))
+        alert_enabled = os.environ.get("ALERT_IMAP_ENABLED", "").strip().casefold()
+        if alert_enabled not in {"", "0", "false", "no", "1", "true", "yes"}:
+            raise ValueError("ALERT_IMAP_ENABLED must be true or false")
         sources = []
         for row in data["sources"]:
+            if isinstance(row, dict) and row.get("kind") == "emailalerts" and alert_enabled in {"1", "true", "yes"}:
+                row = row | {"enabled": True}
             if not isinstance(row, dict) or type(row.get("enabled", True)) is not bool:
                 raise ValueError("Each source must be an object with a boolean enabled flag")
             if not row.get("enabled", True):
@@ -193,9 +211,8 @@ def load_preferences(path=None):
             raise ValueError("Configure at least one source with unique kind and board identifiers")
         data["sources"] = tuple(sources)
         if any(source.kind == "emailalerts" for source in sources):
-            for key in ("ALERT_IMAP_HOST", "ALERT_IMAP_USER", "ALERT_IMAP_PASSWORD"):
-                if not os.environ.get(key, "").strip():
-                    raise ValueError(f"{key} is required when email alerts are enabled")
+            if not all(alert_imap_settings()):
+                raise ValueError("Alert inbox needs ALERT_IMAP_HOST, ALERT_IMAP_USER and ALERT_IMAP_PASSWORD, or Gmail SMTP credentials")
             port = int(os.environ.get("ALERT_IMAP_PORT", "993"))
             if not 1 <= port <= 65535:
                 raise ValueError("ALERT_IMAP_PORT must be between 1 and 65535")

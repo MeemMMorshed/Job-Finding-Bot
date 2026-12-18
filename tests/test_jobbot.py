@@ -10,9 +10,11 @@ import os
 from pathlib import Path
 import smtplib
 import tempfile
+import time as clock_time
 import types
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from jobbot.classify import classify, experience_from
 from jobbot.alert_mail import job_link, parse_alert
@@ -613,7 +615,7 @@ class SourceTests(unittest.TestCase):
             path = Path(folder) / "alerts.json"
             path.write_text(json.dumps({"sources": [{"kind": "emailalerts", "board": "job-alerts"}]}))
             with patch.dict(os.environ, {}, clear=True):
-                with self.assertRaisesRegex(ConfigError, "ALERT_IMAP_HOST"):
+                with self.assertRaisesRegex(ConfigError, "Alert inbox needs"):
                     load_preferences(path)
             env = {"ALERT_IMAP_HOST": "imap.gmail.com", "ALERT_IMAP_USER": "jobs@example.com",
                    "ALERT_IMAP_PASSWORD": "secret"}
@@ -621,6 +623,19 @@ class SourceTests(unittest.TestCase):
                 prefs = load_preferences(path)
             self.assertEqual(prefs.sources[0].name, "emailalerts:job-alerts")
             self.assertFalse(prefs.sources[0].complete)
+
+    def test_alert_inbox_can_reuse_gmail_sender_credentials_when_opted_in(self):
+        env = {"ALERT_IMAP_ENABLED": "true", "SMTP_HOST": "smtp.gmail.com",
+               "SMTP_USER": "jobs@example.com", "SMTP_PASSWORD": "secret"}
+        with patch.dict(os.environ, env, clear=True):
+            prefs = load_preferences()
+            self.assertIn("emailalerts:job-alerts", [source.name for source in prefs.sources])
+            client = Mock()
+            client.select.return_value = ("OK", [b"1"])
+            client.uid.return_value = ("OK", [b""])
+            with patch("jobbot.alert_mail.imaplib.IMAP4_SSL", return_value=client):
+                self.assertEqual(fetch(Source("emailalerts", "job-alerts", complete=False), None), [])
+            client.login.assert_called_once_with("jobs@example.com", "secret")
 
     def test_alert_link_recognizes_requested_job_boards_only(self):
         examples = {
@@ -696,6 +711,17 @@ class SourceTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(http.check_robots, [url] * 4))
         request.assert_called_once_with("https://www.jobbank.gc.ca/robots.txt")
+
+    def test_linkedin_rate_limit_cools_down_host_without_fast_retry(self):
+        http = Http()
+        url = "https://www.linkedin.com/jobs/search/?keywords=software"
+        error = HTTPError(url, 429, "Too many requests", {}, None)
+        http.opener.open = Mock(side_effect=error)
+        with self.assertRaises(RequestError) as failure:
+            http.request(url)
+        self.assertEqual(failure.exception.retry_after, 3600)
+        self.assertEqual(http.opener.open.call_count, 1)
+        self.assertGreater(http.hosts["www.linkedin.com"] - clock_time.monotonic(), 3500)
 
     def test_marketplace_source_preserves_board_date_and_direct_application(self):
         frame = Mock()
